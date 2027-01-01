@@ -4,7 +4,7 @@
 <img alt="Vena" src="assets/vena-logo.png" width="420">
 //--> 
 
-https://github.com/user-attachments/assets/46dcc0a3-be99-4e0b-a72d-9becb72a71f6
+<img alt="Vena banner" src="assets/vena-banner.gif" width="800">
 
 **Kubernetes kubeconfig manager.**<br>
 Find every kubeconfig, merge without deleting sources, switch context from a TUI or your voice.
