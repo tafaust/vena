@@ -26,3 +26,4 @@
 - Add `./uninstall.sh` to remove the installed binary, speech helper, and local models without touching kubeconfig.
 - Embed README demos as animated WebP so GitHub can render them.
 - Embed README demos as GitHub-hosted MP4 so the videos play inline.
+- Put README demo URLs on their own lines so signed-in GitHub visitors can play them.

@@ -23,8 +23,10 @@ Assets:
 - `vena-verify.mp4` — credential verification
 - `vena-asr.mp4` — speech control loop
 
-GitHub READMEs strip repository `<video src="assets/*.mp4">` tags. The README
-embeds the same MP4s from GitHub user-attachment URLs, which play inline.
+GitHub READMEs strip repository `<video src="assets/*.mp4">` tags. A raw
+`<video>` tag pointing at a user-attachment URL also fails for signed-in
+visitors. The README puts each GitHub user-attachment URL on its own line so
+GitHub renders a signed player.
 
 The GitHub Pages site lives in `docs/`.
 
