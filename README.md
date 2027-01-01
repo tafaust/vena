@@ -48,6 +48,16 @@ Requirements: macOS Apple Silicon or Linux, a C compiler, Blood 0.0.30. The inst
 
 The installer never reads or writes kubeconfig files.
 
+</div>
+
+```sh
+./uninstall.sh
+```
+
+<div align="center">
+
+The uninstaller removes `vena`, `vena-asr`, and local speech models. It never reads or writes kubeconfig files, and it leaves Blood installed.
+
 If your shell sets `KUBECONFIG` to anything other than `~/.kube/config`, vena refuses to run. Unset it first.
 
 </div>

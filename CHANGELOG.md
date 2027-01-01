@@ -23,3 +23,4 @@
 - `vena merge` refuses exec/auth-provider configs and never overwrites an existing cluster, user, or context name.
 - Relative import paths stay inside the source directory. The Blood installer is SHA-256 pinned. Speech uses `~/.local/bin/vena-asr` unless an absolute helper path is given.
 - GitHub Pages site with a landing page, command docs, ASCII background, and a sponsor hint.
+- Add `./uninstall.sh` to remove the installed binary, speech helper, and local models without touching kubeconfig.

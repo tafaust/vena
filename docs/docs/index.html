@@ -56,7 +56,9 @@ cd vena
           <p>The binary lands in <code>~/.local/bin/vena</code>. Optional speech:</p>
           <pre><code>./install.sh --asr en
 ./install.sh --asr de</code></pre>
-          <p class="note">If your shell sets <code>KUBECONFIG</code> to anything other than <code>~/.kube/config</code>, vena refuses to run. Unset it first.</p>
+          <p>Remove the installed binary, speech helper, and local models:</p>
+          <pre><code>./uninstall.sh</code></pre>
+          <p class="note">The uninstaller never reads or writes kubeconfig files, and it leaves Blood installed. If your shell sets <code>KUBECONFIG</code> to anything other than <code>~/.kube/config</code>, vena refuses to run. Unset it first.</p>
         </section>
 
         <section id="vena">
