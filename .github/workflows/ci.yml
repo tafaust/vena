@@ -53,7 +53,10 @@ jobs:
       - name: Installer
         run: |
           prefix=$(mktemp -d)
+          home=$(mktemp -d)
           ./install.sh --prefix "$prefix" --skip-check
           "$prefix/bin/vena" --version
+          HOME="$home" ./uninstall.sh --prefix "$prefix"
+          test ! -e "$prefix/bin/vena"
       - name: Disposable HOME smoke tests
         run: blood test -k "cli smoke"
