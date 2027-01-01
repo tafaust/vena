@@ -1,0 +1,364 @@
+namespace vena
+
+/// Standalone kubeconfig merge and context picker.
+@derive(cli.Command)
+@cli.Command(name: "vena", version: "0.1.0")
+pub enum Cmd {
+    @cli.Command(root: true)
+    Default,
+    /// Interactive context picker, optionally with a namespace override.
+    Tui {
+        @cli.Command(short: "n", long: "namespace")
+        ns: Option<str> = .None,
+    },
+    /// Compatibility alias for tui.
+    Switch {
+        @cli.Command(short: "n", long: "namespace")
+        ns: Option<str> = .None,
+    },
+    /// Import a kubeconfig without exec/auth-provider users. Existing names stay unchanged.
+    Merge {
+        @cli.Command(positional: true)
+        file: str,
+    },
+    /// Discover kubeconfigs recursively, without changing any file.
+    Scan {
+        /// Directory to scan (default: HOME).
+        root: Option<str> = .None,
+        /// Include common build/dependency/cache directories.
+        all: bool = false,
+    },
+    /// Preview or explicitly apply a safe consolidation into ~/.kube/config.
+    Organize {
+        /// Directory to scan (default: HOME).
+        root: Option<str> = .None,
+        all: bool = false,
+        apply: bool = false,
+        /// Restrict imports to explicitly listed files (repeat --include for more).
+        include: Vec<str> = [],
+        /// Include discovered exec/auth-provider configurations after reviewing trust.
+        trust_plugins: bool = false,
+        /// Prefer a likely newer certificate only when identity and dates agree.
+        prefer_newer_certs: bool = false,
+        /// Embed readable PEM certificate/key paths under the scan root.
+        embed_certs: bool = false,
+        no_certs: bool = false,
+    },
+    /// Verify current credentials through kubectl (may invoke its configured auth plugin).
+    Verify,
+    /// Drive Vena from local speech: commands or a context name.
+    Asr {
+        /// Use a supplied transcript instead of recording (useful for scripts).
+        text: Option<str> = .None,
+        /// Recognize an existing local WAV/FLAC/MP3 file.
+        audio: Option<str> = .None,
+        /// Model directory containing model.tzf and silero_vad.onnx.
+        model: Option<str> = .None,
+        /// Trusted local helper executable (defaults to ~/.local/bin/vena-asr).
+        helper: Option<str> = .None,
+        language: str = "en",
+        seconds: u64 = 15,
+        @cli.Command(short: "n", long: "namespace")
+        ns: Option<str> = .None,
+        /// Resolve and display the context without changing files.
+        preview: bool = false,
+        /// Skip confirmation only for a unique exact non-production match.
+        yes: bool = false,
+    },
+}
+
+priv fn show_picker(path: str, ns: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} fails { KubeError, std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.write_out(brand_help(false))?
+        std.sys.Stdio.eprintln("vena tui requires an interactive terminal.")
+        return 2
+    }
+    let snapshot = read_config(path)?
+    let picker = picker_from_text(snapshot, ns)?
+    picker.now = std.time.wall_ns()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let cert_root = std.path.resolve(home) catch { std.sys.IoError { .. } => home.clone() }
+        annotate_context_expiry(mut picker.rows, snapshot, cert_root) catch {
+            _ => std.sys.Stdio.eprintln("Certificate expiry inspection skipped."),
+        }
+    }
+    let status = run_picker(mut picker)
+    if status != 0 { return 1 }
+    if !picker.accepted { return 0 }
+    if picker.visible.is_empty() { return 0 }
+    let target = picker.rows[picker.visible[picker.selected]].name
+    save_switch(path, snapshot, target, picker.namespace_override, picker.confirmed_prod)?
+    std.sys.Stdio.write_out(brand_note("pulse", "Switched to ${terminal.sanitize(target)}", brand_color_on()))?
+    0
+}
+
+priv fn show_scan_progress(found: Discovery, dir: str, tty: bool, color: bool) needs { std.os.Libc } {
+    if !tty { return }
+    let _printed: Option<()> = try std.os.eprint(scan_progress_line(found, dir, color))
+}
+
+priv fn clear_scan_progress(tty: bool) needs { std.os.Libc } {
+    if !tty { return }
+    let _printed: Option<()> = try std.os.eprint(scan_progress_clear())
+}
+
+priv fn run_scan(path: str, root: Option<str>, all: bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { KubeError, std.sys.IoError } {
+    let candidate = root.clone() ?? (std.sys.Env.var("HOME") ?? "")
+    if candidate.is_empty() { fail .NoHome }
+    let scan_root = std.path.resolve(candidate)?
+    let target = std.path.resolve(path)?
+    let color = brand_color_on()
+    let tty = std.sys.Stdio.is_tty(2)
+    std.sys.Stdio.write_out(brand_note("hunt", "read-only discovery", color))?
+    let found = if tty {
+        discover_live(scan_root, target, ScanOptions { all_dirs: all }, { scan, dir =>
+            show_scan_progress(scan, dir, tty, color)
+        })?
+    } else {
+        discover(scan_root, target, ScanOptions { all_dirs: all })?
+    }
+    clear_scan_progress(tty)
+    std.sys.Stdio.write_out(scan_report(found, scan_root, color))?
+    0
+}
+
+priv fn verify_auth(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { KubeError, std.sys.IoError } {
+    let doc = parse_config(read_config(path)?)?
+    validate_references(doc)?
+    let active = current_context(doc)?
+    if active.is_empty() { fail .NoContext }
+    // kubectl supplies the credential protocol environment and avoids leaking token output.
+    let cmd = std.sys.command("kubectl")
+    cmd.args = ["--kubeconfig", path.clone(), "--context", active.clone(), "--request-timeout=30s", "auth", "whoami"]
+    cmd.timeout_ns = 60_000_000_000
+    let _result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => {
+            let color = brand_color_on()
+            std.sys.Stdio.eprintln("${brand_note("verify", "Credentials failed. Check kubectl and the auth plugin.", color)}")
+            return 1
+        },
+        e => fail std.sys.IoError { kind: e.kind, path: e.path },
+    }
+    let color = brand_color_on()
+    std.sys.Stdio.write_out(brand_note("verify", "credentials accepted", color))?
+    std.sys.Stdio.write_out(brand_stat("context", terminal.sanitize(active), color))?
+    0
+}
+
+priv fn run_organize(path: str, root: Option<str>, all: bool, apply: bool, include: Vec<str>,
+    opt: OrganizeOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { KubeError, std.sys.IoError } {
+    let candidate = root.clone() ?? (std.sys.Env.var("HOME") ?? "")
+    if candidate.is_empty() { fail .NoHome }
+    let scan_root = std.path.resolve(candidate)?
+    let target = std.path.resolve(path)?
+    let snapshot = read_existing(path)?
+    let parent = std.path.parent(target) catch { _ => fail .UnsafePath }
+    let existing = rebase_import(snapshot.clone() ?? EMPTY_CONFIG, parent)?
+    let normal = merge_kubeconfigs(existing, EMPTY_CONFIG)?
+    let color = brand_color_on()
+    let tty = std.sys.Stdio.is_tty(2)
+    std.sys.Stdio.write_out(brand_note("braid", "consolidation plan", color))?
+    let found = if tty {
+        discover_live(scan_root, target, ScanOptions { all_dirs: all }, { scan, dir =>
+            show_scan_progress(scan, dir, tty, color)
+        })?
+    } else {
+        discover(scan_root, target, ScanOptions { all_dirs: all })?
+    }
+    clear_scan_progress(tty)
+    select_discovered(mut found, scan_root, include)?
+    let plan = plan_organization(normal, found, scan_root, opt, std.time.wall_ns())?
+    std.sys.Stdio.write_out(plan_report(plan, found, scan_root, color))?
+    let _ = plan_yaml(plan)?
+    if apply {
+        if found.truncated {
+            std.sys.Stdio.eprintln("${brand_note("braid", "Refusing to apply incomplete scan; narrow --root.", color)}")
+            return 2
+        }
+        if plan.accepted.is_empty() {
+            std.sys.Stdio.write_out(brand_note("braid", "Nothing accepted. No files changed.", color))?
+            return 0
+        }
+        apply_organization(path, snapshot, plan, found)?
+        std.sys.Stdio.write_out(brand_note("braid", "Wrote ~/.kube/config. Sources left untouched.", color))?
+    } else {
+        std.sys.Stdio.write_out(brand_note("braid", "Preview only. Run organize --apply after reviewing the report.", color))?
+    }
+    0
+}
+
+priv fn execute(cmd: Cmd) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} fails { KubeError, std.sys.IoError } {
+    let path = config_path()?
+    if std.sys.Env.var("KUBECONFIG") is .Some(configured) {
+        if !configured.is_empty() && configured != path {
+            std.sys.Stdio.eprintln("vena uses ~/.kube/config; unset KUBECONFIG first.")
+            return 2
+        }
+    }
+    match cmd {
+        .Default => show_picker(path, .None)?,
+        .Tui { ns } => show_picker(path, ns)?,
+        .Switch { ns } => show_picker(path, ns)?,
+        .Merge { file } => {
+            merge_file(path, file)?
+            let color = brand_color_on()
+            std.sys.Stdio.write_out(brand_note("flow", "merged kubeconfig", color))?
+            std.sys.Stdio.write_out(brand_stat("source", terminal.sanitize(file), color))?
+            std.sys.Stdio.write_out(brand_stat("backup", "config.bak when a previous config existed", color))?
+            0
+        },
+        .Scan { root, all } => run_scan(path, root, all)?,
+        .Organize { root, all, apply, include, trust_plugins, prefer_newer_certs, embed_certs, no_certs } =>
+            run_organize(path, root, all, apply, include, OrganizeOptions {
+                trust_plugins, prefer_newer_certs, embed_certs, inspect_certs: !no_certs,
+            })?,
+        .Verify => verify_auth(path)?,
+        .Asr { text, audio, model, helper, language, seconds, ns, preview, yes } =>
+            run_asr(path, AsrOptions { text: text.clone(), audio: audio.clone(), model: model.clone(), helper: helper.clone(), language: language.clone(), seconds,
+                namespace_name: ns.clone(), preview, yes })?,
+    }
+}
+
+priv fn voice_root(hint: str) -> str needs { std.sys.Env } fails { KubeError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { fail .NoHome }
+    if hint.is_empty() { return home }
+    std.path.join(home, hint)
+}
+
+priv fn run_asr(path: str, opt: AsrOptions) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+    std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} fails { KubeError, std.sys.IoError } {
+    if opt.seconds < 1 || opt.seconds > 15 || (opt.text.is_some() && opt.audio.is_some()) {
+        std.sys.Stdio.eprintln("Use 1–15 seconds to wait for speech; --text and --audio are mutually exclusive.")
+        return 2
+    }
+    let color = brand_color_on()
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let once = opt.text.is_some() || opt.audio.is_some() || opt.preview || !tty
+    if !once { std.sys.Stdio.write_out(voice_help(color))? }
+    let code: u8 = 0
+    while true {
+        if !once {
+            std.sys.Stdio.write_out(brand_note("voice", "listening", color))?
+        }
+        let .Some(transcript) = listen_once(opt) else {
+            if once { return 2 }
+            continue
+        }
+        std.sys.Stdio.write_out(brand_stat("heard", terminal.sanitize(transcript), color))?
+        let intent = parse_voice(transcript)
+        match intent {
+            .Quit => {
+                std.sys.Stdio.write_out(brand_note("voice", "stopped", color))?
+                return 0
+            },
+            .Help => std.sys.Stdio.write_out(voice_help(color))?,
+            .Scan(hint) => {
+                code = run_scan(path, .Some(voice_root(hint)?), false)?
+            },
+            .Organize(apply) => {
+                if apply {
+                    if opt.preview {
+                        std.sys.Stdio.write_out(brand_note("voice", "organize apply", color))?
+                        code = 0
+                    } else if !confirm_phrase("Apply consolidation? type APPLY and press Enter: ", "APPLY") {
+                        std.sys.Stdio.write_out(brand_note("voice", "Cancelled. Nothing changed.", color))?
+                        code = 2
+                    } else {
+                        code = run_organize(path, .None, false, true, [], OrganizeOptions { inspect_certs: true })?
+                    }
+                } else {
+                    code = run_organize(path, .None, false, false, [], OrganizeOptions { inspect_certs: true })?
+                }
+            },
+            .Merge(hint) => {
+                if opt.preview {
+                    std.sys.Stdio.write_out(brand_note("voice", "merge ${terminal.sanitize(hint)}", color))?
+                    code = 0
+                } else {
+                    let home = voice_root("")?
+                    let target = std.path.resolve(path)?
+                    let found = discover(home, target)?
+                    let .Some(source) = match_merge_hint(found, hint) else {
+                        std.sys.Stdio.eprintln("${brand_note("voice", "No unique discovered kubeconfig matched that name.", color)}")
+                        code = 2
+                        if once { return 2 }
+                        continue
+                    }
+                    if !confirm_phrase("Merge ${terminal.sanitize(source)}? type y and press Enter: ", "y") {
+                        std.sys.Stdio.write_out(brand_note("voice", "Cancelled. Nothing changed.", color))?
+                        code = 2
+                    } else {
+                        merge_file(path, source)?
+                        std.sys.Stdio.write_out(brand_note("flow", "merged kubeconfig", color))?
+                        std.sys.Stdio.write_out(brand_stat("source", terminal.sanitize(source), color))?
+                        code = 0
+                    }
+                }
+            },
+            .Verify => {
+                if opt.preview {
+                    std.sys.Stdio.write_out(brand_note("voice", "verify", color))?
+                    code = 0
+                } else {
+                    code = verify_auth(path)?
+                }
+            },
+            .Picker => {
+                if opt.preview {
+                    std.sys.Stdio.write_out(brand_note("voice", "picker", color))?
+                    code = 0
+                } else {
+                    code = show_picker(path, opt.namespace_name)?
+                }
+            },
+            .Switch => {
+                code = asr_switch(path, opt, transcript)?
+            },
+            .Unknown => {
+                std.sys.Stdio.eprintln("${brand_note("voice", "No safe command or context match. Say help.", color)}")
+                code = 2
+            },
+        }
+        if once { return code }
+        if code != 0 { code = 0 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        let color = brand_color_on()
+        if wants_root_help(args) {
+            std.sys.Stdio.write_out(brand_help(color)) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if wants_version(args) {
+            std.sys.Stdio.write_out(brand_version(color)) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let cmd = cli.parse_self<Cmd>() catch { u => return cli.report(move u) }
+        execute(cmd) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("${brand_note("vena", "File or process operation failed. Existing config was not overwritten without a backup.", color)}")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("${brand_note("vena", std.text.show(e), color)}")
+                1
+            },
+        }
+    }
+}

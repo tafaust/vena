@@ -1,0 +1,163 @@
+namespace vena
+
+priv fn quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+// Keep original plain scalars where flow syntax allows, including YAML 1.1
+// boolean/numeric spellings used by Kubernetes' decoder. Quoted values stay quoted.
+priv fn plain_flow_safe(s: str) -> bool {
+    if s.is_empty() || s.trim() != s { return false }
+    let first = s.byte(0)
+    if first < 128 && "!&*|>'\"%@`?:".contains(s[0..1]) { return false }
+    if first == '-' && (s.len() == 1 || s.byte(1) == ' ') { return false }
+    if s.starts_with("---") || s.starts_with("...") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 || c == ':' || c == '#' || c == ',' ||
+            c == '[' || c == ']' || c == '{' || c == '}' { return false }
+    }
+    true
+}
+
+// A YAML tape is immutable. Render a safe flow representation of each retained node,
+// then validate through the YAML package before producing block YAML.
+priv fn render(doc: yaml.Doc, id: yaml.NodeId) -> str fails { KubeError } {
+    match doc.kind(id) {
+        .Scalar => {
+            if doc.is_null(id) { return "null" }
+            let s = scalar(doc, id)?
+            if doc.scalar_style(id) == .Plain && plain_flow_safe(s) { return s }
+            quote(s)
+        },
+        .Map => {
+            let out = "{"
+            let cur = doc.first_child(id)
+            while cur is .Some(k) {
+                if out.len() > 1 { out.push(", ") }
+                out.push(quote(scalar(doc, k)?))
+                out.push(": ")
+                let .Some(v) = doc.next_child(id, k) else { fail .InvalidConfig }
+                out.push(render(doc, v)?)
+                cur = doc.next_child(id, v)
+            }
+            out.push("}")
+            out
+        },
+        .Seq => {
+            let out = "["
+            let cur = doc.first_child(id)
+            while cur is .Some(n) {
+                if out.len() > 1 { out.push(", ") }
+                out.push(render(doc, n)?)
+                cur = doc.next_child(id, n)
+            }
+            out.push("]")
+            out
+        },
+        _ => fail .UnsupportedYaml,
+    }
+}
+
+priv struct Entry {
+    name: str,
+    value: str,
+}
+
+priv fn upsert(mut rows: Vec<Entry>, move entry: Entry) {
+    for row in mut rows {
+        if row.name == entry.name {
+            row.value = entry.value.clone()
+            return
+        }
+    }
+    rows.push(move entry)
+}
+
+priv fn append_section(mut rows: Vec<Entry>, doc: yaml.Doc, key: str) fails { KubeError } {
+    if section(doc, key)? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let name = named(doc, n, key)?
+            upsert(mut rows, Entry { name: name, value: render(doc, n)? })
+            cur = doc.next_child(seq, n)
+        }
+    }
+}
+
+priv fn render_entries(rows: Vec<Entry>) -> str {
+    if rows.is_empty() { return "[]" }
+    let out = "[\n"
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",\n") }
+        out.push("    ")
+        out.push(rows[i].value)
+    }
+    out.push("\n  ]")
+    out
+}
+
+priv fn is_managed(key: str) -> bool {
+    key == "clusters" || key == "users" || key == "contexts" || key == "current-context"
+}
+
+priv fn append_extras(mut out: str, doc: yaml.Doc, other: yaml.Doc, incoming: bool) fails { KubeError } {
+    let root = root_of(doc)?
+    let other_root = root_of(other)?
+    let cur = doc.first_child(root)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(root, k) else { fail .InvalidConfig }
+        if !is_managed(key) && (!incoming || other.get(other_root, key).is_none()) {
+            out.push(quote(key))
+            out.push(": ")
+            out.push(render(doc, v)?)
+            out.push("\n")
+        }
+        cur = doc.next_child(root, v)
+    }
+}
+
+
+// yaml.emit may drop quotes from YAML 1.2 strings such as "yes" which have a
+// different interpretation in Kubernetes' YAML decoder. Preserve quote style.
+priv fn block_yaml(doc: yaml.Doc) -> str fails { KubeError } {
+    let output = ""
+    block_node(doc, root_of(doc)?, 0, mut output)?
+    let checked = parse_config(output)?
+    validate_references(checked)?
+    output
+}
+
+priv fn indent(mut output: str, depth: u64) {
+    for _i in 0..depth { output.push(" ") }
+}
+
+priv fn block_value(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut output: str) fails { KubeError } {
+    if (doc.kind(id) == .Map || doc.kind(id) == .Seq) && doc.child_count(id) > 0 {
+        output.push("\n")
+        block_node(doc, id, depth + 2, mut output)?
+    } else {
+        output.push(" ")
+        output.push(render(doc, id)?)
+        output.push("\n")
+    }
+}
+
+priv fn block_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut output: str) fails { KubeError } {
+    let cur = doc.first_child(id)
+    while cur is .Some(n) {
+        indent(mut output, depth)
+        if doc.kind(id) == .Map {
+            output.push(quote(scalar(doc, n)?))
+            output.push(":")
+            let .Some(v) = doc.next_child(id, n) else { fail .InvalidConfig }
+            block_value(doc, v, depth, mut output)?
+            cur = doc.next_child(id, v)
+        } else {
+            output.push("-")
+            block_value(doc, n, depth, mut output)?
+            cur = doc.next_child(id, n)
+        }
+    }
+}

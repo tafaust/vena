@@ -1,0 +1,411 @@
+namespace vena
+
+priv struct MergeRec {
+    name: str,
+    value: str,
+    payload: str,
+}
+
+priv fn merge_name_taken(rows: Vec<MergeRec>, name: str) -> bool {
+    for row in rows { if row.name == name { return true } }
+    false
+}
+
+priv fn merge_fresh_name(rows: Vec<MergeRec>, name: str) -> str {
+    if !merge_name_taken(rows, name) { return name.clone() }
+    let i: u64 = 2
+    loop {
+        let candidate = "$name~$i"
+        if !merge_name_taken(rows, candidate) { return candidate }
+        i += 1
+    }
+}
+
+priv fn merge_same_entry(rows: Vec<MergeRec>, name: str, payload: str) -> bool {
+    for row in rows {
+        if row.name == name && row.payload == payload { return true }
+    }
+    false
+}
+
+priv fn merge_existing_alias(rows: Vec<MergeRec>, name: str, payload: str) -> Option<str> {
+    if merge_same_entry(rows, name, payload) { return .Some(name.clone()) }
+    if !merge_name_taken(rows, name) { return .None }
+    let i: u64 = 2
+    loop {
+        let candidate = "$name~$i"
+        if merge_same_entry(rows, candidate, payload) { return .Some(candidate) }
+        if !merge_name_taken(rows, candidate) { return .None }
+        i += 1
+    }
+}
+
+priv fn merge_entries(rows: Vec<MergeRec>) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    for row in rows {
+        entries.push(Entry { name: row.name.clone(), value: row.value.clone() })
+    }
+    entries
+}
+
+priv struct NamedRender {
+    member: str,
+    name: str,
+    cluster: str,
+    user: str,
+}
+
+priv fn render_named_entry(doc: yaml.Doc, node: yaml.NodeId, spec: NamedRender) -> str fails { KubeError } {
+    let out = "{"
+    let saw_name = false
+    let cur = doc.first_child(node)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(node, k) else { fail .InvalidConfig }
+        if out.len() > 1 { out.push(", ") }
+        out.push(quote(key))
+        out.push(": ")
+        if key == "name" {
+            out.push(quote(spec.name))
+            saw_name = true
+        } else if key == spec.member && spec.member == "context" {
+            out.push(render_remapped_context(doc, v, spec.cluster, spec.user)?)
+        } else {
+            out.push(render(doc, v)?)
+        }
+        cur = doc.next_child(node, v)
+    }
+    if !saw_name { fail .InvalidConfig }
+    out.push("}")
+    out
+}
+
+priv fn render_remapped_context(doc: yaml.Doc, body: yaml.NodeId, cluster: str, user: str) -> str fails { KubeError } {
+    if doc.kind(body) != .Map { fail .InvalidConfig }
+    let out = "{"
+    let cur = doc.first_child(body)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(body, k) else { fail .InvalidConfig }
+        if out.len() > 1 { out.push(", ") }
+        out.push(quote(key))
+        out.push(": ")
+        if key == "cluster" { out.push(quote(cluster)) }
+        else if key == "user" { out.push(quote(user)) }
+        else { out.push(render(doc, v)?) }
+        cur = doc.next_child(body, v)
+    }
+    out.push("}")
+    out
+}
+
+priv fn context_payload(doc: yaml.Doc, node: yaml.NodeId, cluster: str, user: str) -> str fails { KubeError } {
+    let .Some(body) = doc.get(node, "context") else { fail .InvalidConfig }
+    render_remapped_context(doc, body, cluster, user)?
+}
+
+priv fn append_existing(mut rows: Vec<MergeRec>, doc: yaml.Doc, key: str) fails { KubeError } {
+    if section(doc, key)? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let name = named(doc, n, key)?
+            if !merge_name_taken(rows, name) {
+                let .Some(body) = doc.get(n, payload_key(key)) else { fail .InvalidConfig }
+                let payload = if key == "contexts" {
+                    let cluster = field(doc, body, "cluster")?
+                    let user = optional_field(doc, body, "user")?
+                    context_payload(doc, n, cluster, user)?
+                } else {
+                    render(doc, body)?
+                }
+                rows.push(MergeRec {
+                    name: name.clone(),
+                    value: render(doc, n)?,
+                    payload: payload,
+                })
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+}
+
+priv fn ingest_named(mut rows: Vec<MergeRec>, doc: yaml.Doc, key: str) -> Map<str, str> fails { KubeError } {
+    let aliases: Map<str, str> = Map.new()
+    if section(doc, key)? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let name = named(doc, n, key)?
+            let .Some(body) = doc.get(n, payload_key(key)) else { fail .InvalidConfig }
+            let payload = render(doc, body)?
+            if merge_existing_alias(rows, name, payload) is .Some(existing) {
+                aliases.insert(name.clone(), existing)
+            } else {
+                let dest = merge_fresh_name(rows, name)
+                rows.push(MergeRec {
+                    name: dest.clone(),
+                    value: render_named_entry(doc, n, NamedRender { member: payload_key(key), name: dest.clone(), cluster: "", user: "" })?,
+                    payload: payload,
+                })
+                aliases.insert(name.clone(), dest)
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    aliases
+}
+
+priv fn ingest_contexts(mut rows: Vec<MergeRec>, doc: yaml.Doc, clusters: Map<str, str>, users: Map<str, str>) -> Map<str, str> fails { KubeError } {
+    let aliases: Map<str, str> = Map.new()
+    if section(doc, "contexts")? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let name = named(doc, n, "contexts")?
+            let .Some(body) = doc.get(n, "context") else { fail .InvalidConfig }
+            let old_cluster = field(doc, body, "cluster")?
+            let old_user = optional_field(doc, body, "user")?
+            let cluster = clusters.lookup(old_cluster) ?? old_cluster.clone()
+            let user = if old_user.is_empty() { "" } else { users.lookup(old_user) ?? old_user.clone() }
+            let payload = context_payload(doc, n, cluster, user)?
+            if merge_existing_alias(rows, name, payload) is .Some(existing) {
+                aliases.insert(name.clone(), existing)
+            } else {
+                let dest = merge_fresh_name(rows, name)
+                rows.push(MergeRec {
+                    name: dest.clone(),
+                    value: render_named_entry(doc, n, NamedRender { member: "context", name: dest.clone(), cluster: cluster.clone(), user: user.clone() })?,
+                    payload: payload,
+                })
+                aliases.insert(name.clone(), dest)
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    aliases
+}
+
+priv fn merged_has_context(rows: Vec<MergeRec>, name: str) -> bool {
+    merge_name_taken(rows, name)
+}
+
+pub fn merge_kubeconfigs(existing: str, incoming: str) -> str fails { KubeError } {
+    let base = parse_config(existing)?
+    let add = parse_config(incoming)?
+    let clusters: Vec<MergeRec> = []
+    let users: Vec<MergeRec> = []
+    let contexts: Vec<MergeRec> = []
+    append_existing(mut clusters, base, "clusters")?
+    append_existing(mut users, base, "users")?
+    append_existing(mut contexts, base, "contexts")?
+    let cluster_alias = ingest_named(mut clusters, add, "clusters")?
+    let user_alias = ingest_named(mut users, add, "users")?
+    let context_alias = ingest_contexts(mut contexts, add, cluster_alias, user_alias)?
+    let out = ""
+    append_extras(mut out, base, add, false)?
+    append_extras(mut out, add, base, true)?
+    out.push("clusters: ")
+    out.push(render_entries(merge_entries(clusters)))
+    out.push("\nusers: ")
+    out.push(render_entries(merge_entries(users)))
+    out.push("\ncontexts: ")
+    out.push(render_entries(merge_entries(contexts)))
+    out.push("\n")
+    let active = current_context(base)?
+    if !active.is_empty() && !merged_has_context(contexts, active) { active = "" }
+    if active.is_empty() {
+        let proposed = current_context(add)?
+        let mapped = context_alias.lookup(proposed) ?? proposed.clone()
+        if !mapped.is_empty() && merged_has_context(contexts, mapped) && !is_production(mapped) {
+            active = mapped
+        }
+    }
+    out.push("current-context: ")
+    out.push(quote(active))
+    out.push("\n")
+    let merged = parse_config(out)?
+    validate_references(merged)?
+    block_yaml(merged)?
+}
+
+pub fn switch_context(text: str, target: str, ns: Option<str>, confirmed: bool) -> str fails { KubeError } {
+    let doc = parse_config(text)?
+    validate_references(doc)?
+    if ns is .Some(value) {
+        if !valid_namespace(value) { fail .InvalidConfig }
+    }
+    if !contains_name(doc, "contexts", target)? { fail .InvalidContext }
+    if is_production(target) && !confirmed { fail .ProductionConfirmationRequired }
+    let out = ""
+    let root = root_of(doc)?
+    let cur = doc.first_child(root)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(root, k) else { fail .InvalidConfig }
+        if key != "current-context" {
+            out.push(quote(key))
+            out.push(": ")
+            if key == "contexts" && ns.is_some() {
+                out.push(render_contexts(doc, v, target, ns ?? "")?)
+            } else {
+                out.push(render(doc, v)?)
+            }
+            out.push("\n")
+        }
+        cur = doc.next_child(root, v)
+    }
+    out.push("current-context: ")
+    out.push(quote(target))
+    out.push("\n")
+    let changed = parse_config(out)?
+    validate_references(changed)?
+    block_yaml(changed)?
+}
+
+priv fn render_contexts(doc: yaml.Doc, seq: yaml.NodeId, target: str, ns: str) -> str fails { KubeError } {
+    let rows: Vec<Entry> = []
+    let cur = doc.first_child(seq)
+    while cur is .Some(n) {
+        let name = named(doc, n, "contexts")?
+        let value = if name == target { render_context_namespace(doc, n, ns)? } else { render(doc, n)? }
+        rows.push(Entry { name: name, value: value })
+        cur = doc.next_child(seq, n)
+    }
+    render_entries(rows)
+}
+
+priv fn render_context_namespace(doc: yaml.Doc, node: yaml.NodeId, ns: str) -> str fails { KubeError } {
+    let out = "{"
+    let cur = doc.first_child(node)
+    while cur is .Some(k) {
+        if out.len() > 1 { out.push(", ") }
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(node, k) else { fail .InvalidConfig }
+        out.push(quote(key))
+        out.push(": ")
+        if key == "context" {
+            let body = "{"
+            let field_cur = doc.first_child(v)
+            while field_cur is .Some(f) {
+                let field_key = scalar(doc, f)?
+                let .Some(fv) = doc.next_child(v, f) else { fail .InvalidConfig }
+                if field_key != "namespace" {
+                    if body.len() > 1 { body.push(", ") }
+                    body.push(quote(field_key))
+                    body.push(": ")
+                    body.push(render(doc, fv)?)
+                }
+                field_cur = doc.next_child(v, fv)
+            }
+            if !ns.is_empty() {
+                if body.len() > 1 { body.push(", ") }
+                body.push("namespace: ")
+                body.push(quote(ns))
+            }
+            body.push("}")
+            out.push(body)
+        } else {
+            out.push(render(doc, v)?)
+        }
+        cur = doc.next_child(node, v)
+    }
+    out.push("}")
+    out
+}
+
+// Import paths are interpreted relative to their original file, not ~/.kube.
+// Do not modify environment variables or arbitrary exec arguments.
+priv fn path_field(key: str, member: str) -> bool {
+    (member == "cluster" && key == "certificate-authority") ||
+    (member == "user" && (key == "client-certificate" || key == "client-key" || key == "tokenFile"))
+}
+
+priv fn confined_under(path: str, dir: str) -> bool {
+    let root = std.path.normalize(dir)
+    let norm = std.path.normalize(path)
+    if norm == root { return true }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    norm.starts_with(prefix)
+}
+
+priv fn rebased(value: str, dir: str) -> str fails { KubeError } {
+    if value.is_empty() { return "" }
+    if std.path.is_abs(value) { return std.path.normalize(value) }
+    let joined = std.path.normalize(std.path.join(dir, value))
+    if !confined_under(joined, dir) { fail .UnsafePath }
+    joined
+}
+
+priv fn render_import_map(doc: yaml.Doc, node: yaml.NodeId, member: str, dir: str) -> str fails { KubeError } {
+    if doc.kind(node) != .Map { fail .InvalidConfig }
+    let out = "{"
+    let cur = doc.first_child(node)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(node, k) else { fail .InvalidConfig }
+        if out.len() > 1 { out.push(", ") }
+        out.push(quote(key))
+        out.push(": ")
+        if path_field(key, member) && !doc.is_null(v) {
+            out.push(quote(rebased(scalar(doc, v)?, dir)?))
+        } else if key == "exec" && member == "user" && doc.kind(v) == .Map {
+            out.push(render_import_map(doc, v, "exec", dir)?)
+        } else if member == "exec" && key == "command" && !doc.is_null(v) {
+            let command = scalar(doc, v)?
+            out.push(quote(if command.contains("/") { rebased(command, dir)? } else { command.clone() }))
+        } else {
+            out.push(render(doc, v)?)
+        }
+        cur = doc.next_child(node, v)
+    }
+    out.push("}")
+    out
+}
+
+priv fn render_import_entry(doc: yaml.Doc, node: yaml.NodeId, member: str, dir: str) -> str fails { KubeError } {
+    let out = "{"
+    let cur = doc.first_child(node)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(node, k) else { fail .InvalidConfig }
+        if out.len() > 1 { out.push(", ") }
+        out.push(quote(key))
+        out.push(": ")
+        if key == member {
+            out.push(render_import_map(doc, v, member, dir)?)
+        } else {
+            out.push(render(doc, v)?)
+        }
+        cur = doc.next_child(node, v)
+    }
+    out.push("}")
+    out
+}
+
+pub fn rebase_import(text: str, dir: str) -> str fails { KubeError } {
+    if !std.path.is_abs(dir) { fail .UnsafePath }
+    let doc = parse_config(text)?
+    let root = root_of(doc)?
+    let out = ""
+    let cur = doc.first_child(root)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(root, k) else { fail .InvalidConfig }
+        out.push(quote(key))
+        out.push(": ")
+        if (key == "clusters" || key == "users") && !doc.is_null(v) {
+            if doc.kind(v) != .Seq { fail .InvalidConfig }
+            let rows: Vec<Entry> = []
+            let elem = doc.first_child(v)
+            while elem is .Some(n) {
+                let name = named(doc, n, key)?
+                rows.push(Entry { name: name, value: render_import_entry(doc, n, payload_key(key), dir)? })
+                elem = doc.next_child(v, n)
+            }
+            out.push(render_entries(rows))
+        } else {
+            out.push(render(doc, v)?)
+        }
+        out.push("\n")
+        cur = doc.next_child(root, v)
+    }
+    out
+}

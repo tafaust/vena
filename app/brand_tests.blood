@@ -1,0 +1,33 @@
+namespace vena
+
+test "branded help names the circulatory picker and 0.1.0" {
+    let help = brand_help(false)
+    assert help.contains("VENA")
+    assert help.contains("▄█████▄")
+    assert help.contains("▀████▄ █▄████▀")
+    assert help.contains("0.1.0")
+    assert help.contains("Kubernetes has a circulatory system now.")
+    assert help.contains("vena scan")
+    assert help.contains("production names need a separate y")
+    assert !help.contains("\u{1b}")
+}
+
+test "colored help emits crimson escape codes" {
+    let help = brand_help(true)
+    assert help.contains("VENA")
+    assert help.contains("\u{1b}[38;2;220;31;58m")
+}
+
+test "root help and version flags are recognized" {
+    assert wants_root_help(["--help"])
+    assert wants_root_help(["-h"])
+    assert wants_root_help(["help"])
+    assert wants_root_help(["vena", "--help"])
+    assert !wants_root_help(["scan", "--help"])
+    assert !wants_root_help(["vena", "scan", "--help"])
+    assert wants_version(["--version"])
+    assert wants_version(["-V"])
+    assert wants_version(["vena", "--version"])
+    assert !wants_version([])
+    assert !wants_version(["vena"])
+}

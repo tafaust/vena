@@ -1,0 +1,221 @@
+namespace vena
+
+@derive(Copy, Eq)
+pub enum Rotation {
+    Unrelated,
+    Ambiguous,
+    ExistingNewer,
+    IncomingNewer,
+}
+
+pub struct CertInfo {
+    pub subject: str,
+    pub issuer: str,
+    pub serial: str,
+    pub start: i64,
+    pub end: i64,
+}
+
+priv fn month_number(s: str) -> str {
+    match s {
+        "Jan" => "01", "Feb" => "02", "Mar" => "03", "Apr" => "04",
+        "May" => "05", "Jun" => "06", "Jul" => "07", "Aug" => "08",
+        "Sep" => "09", "Oct" => "10", "Nov" => "11", "Dec" => "12",
+        _ => "",
+    }
+}
+
+pub fn parse_openssl_date(s: str) -> Option<i64> {
+    let parts: Vec<str> = []
+    for part in s.trim().split(" ") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    if parts.len() != 5 || parts[4] != "GMT" { return .None }
+    let month = month_number(parts[0])
+    if month.is_empty() { return .None }
+    let day = if parts[1].len() == 1 { "0${parts[1]}" } else { parts[1].clone() }
+    let iso = "${parts[3]}-$month-${day}T${parts[2]}Z"
+    let ts = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return .None }
+    .Some(ts.ns)
+}
+
+pub fn rotation(a: Option<CertInfo>, b: Option<CertInfo>, now: i64) -> Rotation {
+    let .Some(old) = a else { return .Unrelated }
+    let .Some(new) = b else { return .Unrelated }
+    if old.subject != new.subject || old.issuer != new.issuer { return .Unrelated }
+    if old.serial == new.serial { return .Ambiguous }
+    if new.start > old.start && new.end >= old.end && new.start <= now && now < new.end {
+        return .IncomingNewer
+    }
+    if old.start > new.start && old.end >= new.end && old.start <= now && now < old.end {
+        return .ExistingNewer
+    }
+    .Ambiguous
+}
+
+priv fn cert_only(doc: yaml.Doc, body: yaml.NodeId) -> bool fails { KubeError } {
+    let cur = doc.first_child(body)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(body, k) else { fail .InvalidConfig }
+        if key != "client-certificate" && key != "client-certificate-data" &&
+            key != "client-key" && key != "client-key-data" { return false }
+        cur = doc.next_child(body, v)
+    }
+    true
+}
+
+priv fn credential_bytes(doc: yaml.Doc, body: yaml.NodeId, data_key: str, file_key: str, root: str)
+    -> Option<Vec<u8>> needs { std.sys.Fs } fails { KubeError } {
+    let raw = optional_field(doc, body, data_key)?
+    if !raw.is_empty() {
+        if raw.len() > 262_144 { return .None }
+        let decoded = std.enc.base64_decode_vec(raw, .Standard) catch { std.Malformed { .. } => return .None }
+        return .Some(decoded)
+    }
+    let path = optional_field(doc, body, file_key)?
+    if path.is_empty() || !std.path.is_abs(path) { return .None }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    let actual = std.path.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    if !actual.starts_with("${root}/") { return .None }
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(actual, 196_608) catch { std.sys.IoError { .. } => return .None }
+    .Some(buf.view_of().to_vec())
+}
+
+// The only cryptographic work is delegated to the OS OpenSSL executable;
+// the private key is passed by stdin, never argv, a temp file or output.
+priv fn openssl(args: Vec<str>, input: [u8]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = args.clone()
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin", "OPENSSL_CONF=/dev/null"])
+    cmd.timeout_ns = 3_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) catch { std.sys.IoError { .. } => return .None }
+    child.write_all(input) catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            return .None
+        },
+    }
+    let output = std.sys.IoChild.close(move child) catch { std.sys.IoError { .. } => return .None }
+    if output.status != (.Code { code: 0 }) || output.stdout.len() > 65_536 { return .None }
+    .Some(output.stdout)
+}
+
+priv fn metadata(text: str) -> Option<CertInfo> {
+    let subject = ""
+    let issuer = ""
+    let serial = ""
+    let start: Option<i64> = .None
+    let end: Option<i64> = .None
+    for line in text.lines() {
+        if line.starts_with("subject=") { subject = line[8..line.len()].trim().clone() }
+        if line.starts_with("issuer=") { issuer = line[7..line.len()].trim().clone() }
+        if line.starts_with("serial=") { serial = line[7..line.len()].trim().clone() }
+        if line.starts_with("notBefore=") { start = parse_openssl_date(line[10..line.len()]) }
+        if line.starts_with("notAfter=") { end = parse_openssl_date(line[9..line.len()]) }
+    }
+    if subject.is_empty() || issuer.is_empty() || serial.is_empty() { return .None }
+    let .Some(a) = start else { return .None }
+    let .Some(b) = end else { return .None }
+    if a >= b { return .None }
+    .Some(CertInfo { subject, issuer, serial, start: a, end: b })
+}
+
+priv fn named_user_body(doc: yaml.Doc, name: str) -> Option<yaml.NodeId> fails { KubeError } {
+    if section(doc, "users")? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            if named(doc, n, "users")? == name {
+                let .Some(body) = doc.get(n, "user") else { fail .InvalidConfig }
+                return .Some(body)
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    .None
+}
+
+pub fn annotate_context_expiry(mut rows: Vec<ContextRow>, text: str, root: str)
+    needs { std.sys.Fs, std.sys.Process } fails { KubeError } {
+    let doc = parse_config(text)?
+    for row in mut rows {
+        if row.user.is_empty() { continue }
+        if named_user_body(doc, row.user)? is .Some(body) {
+            if inspect_cert(doc, body, root)? is .Some(info) {
+                row.cert_end = .Some(info.end)
+            }
+        }
+    }
+}
+
+pub fn expiry_label(end: Option<i64>, now: i64) -> str {
+    let .Some(ts) = end else { return "" }
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: ts })
+    let date = if stamp.len() >= 10 { stamp[0..10].clone() } else { stamp }
+    if now >= ts { " expired $date" } else { " exp $date" }
+}
+
+pub fn inspect_cert(doc: yaml.Doc, body: yaml.NodeId, root: str) -> Option<CertInfo>
+    needs { std.sys.Fs, std.sys.Process } fails { KubeError } {
+    if !cert_only(doc, body)? { return .None }
+    let .Some(cert) = credential_bytes(doc, body, "client-certificate-data", "client-certificate", root)? else { return .None }
+    let .Some(key) = credential_bytes(doc, body, "client-key-data", "client-key", root)? else { return .None }
+    let .Some(cert_public) = openssl(["x509", "-noout", "-pubkey"], cert) else { return .None }
+    let .Some(key_public) = openssl(["pkey", "-pubout", "-passin", "pass:"], key) else { return .None }
+    if cert_public.trim() != key_public.trim() || cert_public.trim().is_empty() { return .None }
+    let .Some(info) = openssl(["x509", "-noout", "-subject", "-issuer", "-serial", "-startdate", "-enddate", "-nameopt", "RFC2253"], cert) else { return .None }
+    metadata(info)
+}
+
+// Optional self-contained output for PEM files under the scan root. Never read
+// arbitrary external paths, dereference final symlinks, or embed tokenFile.
+priv fn embed_body(doc: yaml.Doc, body: yaml.NodeId, member: str, root: str)
+    -> str needs { std.sys.Fs } fails { KubeError } {
+    let replacements: Vec<Entry> = []
+    let pairs: Vec<(str, str)> = if member == "cluster" {
+        [("certificate-authority", "certificate-authority-data")]
+    } else {
+        [("client-certificate", "client-certificate-data"), ("client-key", "client-key-data")]
+    }
+    for pair in pairs {
+        let path = optional_field(doc, body, pair.0)?
+        let prior = optional_field(doc, body, pair.1)?
+        if path.is_empty() || !prior.is_empty() { continue }
+        if credential_bytes(doc, body, pair.1, pair.0, root)? is .Some(bytes) {
+            let text = std.text.from_utf8_lossy(bytes)
+            let pem = if pair.0 == "client-key" {
+                text.starts_with("-----BEGIN PRIVATE KEY-----") ||
+                text.starts_with("-----BEGIN RSA PRIVATE KEY-----") ||
+                text.starts_with("-----BEGIN EC PRIVATE KEY-----")
+            } else {
+                text.starts_with("-----BEGIN CERTIFICATE-----")
+            }
+            if pem { replacements.push(Entry { name: pair.0.clone(),
+                value: std.enc.base64_str(bytes, .Standard) }) }
+        }
+    }
+    if replacements.is_empty() { return render(doc, body)? }
+    let out = "{"
+    let cur = doc.first_child(body)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(body, k) else { fail .InvalidConfig }
+        let replaced = for row in replacements {
+            if key == row.name || key == "${row.name}-data" { break true }
+        } else { false }
+        if !replaced {
+            if out.len() > 1 { out.push(", ") }
+            out.push("${quote(key)}: ${render(doc, v)?}")
+        }
+        cur = doc.next_child(body, v)
+    }
+    for row in replacements {
+        if out.len() > 1 { out.push(", ") }
+        out.push("${quote("${row.name}-data")}: ${quote(row.value)}")
+    }
+    out.push("}")
+    out
+}

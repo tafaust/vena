@@ -1,0 +1,332 @@
+namespace vena
+
+priv const BASE: str = """
+apiVersion: v1
+kind: Config
+preferences: {}
+extensions:
+- name: marker
+  extension:
+    number: 123
+    string: "123"
+    bool: true
+    nullValue: null
+    labels: ["yes", "a,b", "quoted: value"]
+clusters:
+- name: dev
+  cluster:
+    server: https://dev.example.invalid
+    certificate-authority-data: Y2E=
+- name: prod
+  cluster:
+    server: https://prod.example.invalid
+users:
+- name: team
+  user:
+    token: old-token
+    client-key-data: b2xk
+- name: independent
+  user:
+    token: unrelated
+contexts:
+- name: dev
+  context:
+    cluster: dev
+    user: team
+    namespace: sandbox
+- name: PROD-eu
+  context:
+    cluster: prod
+    user: independent
+current-context: dev
+"""
+
+priv const IMPORT: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: dev
+  cluster:
+    server: https://new.example.invalid
+- name: qa
+  cluster:
+    server: https://qa.example.invalid
+users:
+- name: team
+  user:
+    client-certificate-data: bmV3
+    client-key-data: bmV3
+- name: qa
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: kubelogin
+      args: ["--mode", "a,b"]
+      interactiveMode: Never
+contexts:
+- name: qa
+  context:
+    cluster: qa
+    user: qa
+current-context: qa
+"""
+
+priv fn entry_body(doc: yaml.Doc, section_key: str, name: str, body_key: str) -> yaml.NodeId fails { KubeError } {
+    let .Some(seq) = section(doc, section_key)? else { fail KubeError.InvalidConfig }
+    let cur = doc.first_child(seq)
+    while cur is .Some(n) {
+        if field(doc, n, "name")? == name {
+            let .Some(body) = doc.get(n, body_key) else { fail KubeError.InvalidConfig }
+            return body
+        }
+        cur = doc.next_child(seq, n)
+    }
+    fail KubeError.InvalidConfig
+}
+
+test "merge keeps existing names and stores colliding imports under a fresh name" {
+    let merged = merge_kubeconfigs(BASE, IMPORT)?
+    let doc = parse_config(merged)?
+    let list = contexts(doc)?
+    assert list.len() == 3
+    assert list[0].name == "dev"
+    assert list[1].name == "PROD-eu"
+    assert list[2].name == "qa"
+    assert current_context(doc)? == "dev"
+    let user = entry_body(doc, "users", "team", "user")?
+    assert field(doc, user, "token")? == "old-token"
+    assert field(doc, user, "client-key-data")? == "b2xk"
+    let imported = entry_body(doc, "users", "team~2", "user")?
+    assert field(doc, imported, "client-key-data")? == "bmV3"
+    let independent = entry_body(doc, "users", "independent", "user")?
+    assert field(doc, independent, "token")? == "unrelated"
+    let cluster = entry_body(doc, "clusters", "dev", "cluster")?
+    assert field(doc, cluster, "server")? == "https://dev.example.invalid"
+    assert field(doc, cluster, "certificate-authority-data")? == "Y2E="
+    let imported_cluster = entry_body(doc, "clusters", "dev~2", "cluster")?
+    assert field(doc, imported_cluster, "server")? == "https://new.example.invalid"
+    let qa = entry_body(doc, "users", "qa", "user")?
+    let .Some(exec) = doc.get(qa, "exec") else { fail KubeError.InvalidConfig }
+    assert field(doc, exec, "command")? == "kubelogin"
+    assert merge_kubeconfigs(merged, IMPORT)? == merged
+}
+
+test "merge preserves unknown nested data and scalar types" {
+    let doc = parse_config(merge_kubeconfigs(BASE, IMPORT)?)?
+    let root = root_of(doc)?
+    let ext = doc.get(root, "extensions") ?? root
+    let row = child(doc, ext, 0)?
+    let value = doc.get(row, "extension") ?? row
+    assert doc.as_i64(doc.get(value, "number") ?? root) == .Some(123)
+    assert doc.as_i64(doc.get(value, "string") ?? root).is_none()
+    assert field(doc, value, "string")? == "123"
+    assert doc.as_bool(doc.get(value, "bool") ?? root) == .Some(true)
+    assert doc.is_null(doc.get(value, "nullValue") ?? root)
+    let labels = doc.get(value, "labels") ?? root
+    assert scalar(doc, child(doc, labels, 1)?)? == "a,b"
+}
+
+test "merge keeps the existing user and retains colliding duplicates" {
+    let dup = """
+users:
+- name: team
+  user: {token: first}
+- name: team
+  user: {token: second}
+"""
+    let merged = merge_kubeconfigs(BASE, dup)?
+    let doc = parse_config(merged)?
+    let seq = section(doc, "users") ?? .None
+    let .Some(id) = seq else { fail KubeError.InvalidConfig }
+    assert doc.child_count(id) == 4
+    assert field(doc, entry_body(doc, "users", "team", "user")?, "token")? == "old-token"
+    assert field(doc, entry_body(doc, "users", "team~2", "user")?, "token")? == "first"
+    assert field(doc, entry_body(doc, "users", "team~3", "user")?, "token")? == "second"
+    assert merge_kubeconfigs(merged, dup)? == merged
+}
+
+test "merge into empty config imports current context" {
+    let doc = parse_config(merge_kubeconfigs(EMPTY_CONFIG, IMPORT)?)?
+    assert current_context(doc)? == "qa"
+    assert contexts(doc)?.len() == 1
+}
+
+test "merge keeps contexts when current-context is stale" {
+    let stale = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: https://stale.example.invalid}
+users:
+- name: u
+  user: {token: stale-token}
+contexts:
+- name: lab
+  context: {cluster: c, user: u}
+current-context: missing-context
+"""
+    let doc = parse_config(merge_kubeconfigs(EMPTY_CONFIG, stale)?)?
+    assert contexts(doc)?.len() == 1
+    assert current_context(doc)? == ""
+}
+
+test "malformed and unsupported YAML is rejected" {
+    assert (try merge_kubeconfigs(BASE, "users: [")) is .Err(_)
+    assert (try merge_kubeconfigs(BASE, "users: []\nusers: []")) is .Err(_)
+    assert (try merge_kubeconfigs(BASE, "users: &a []\nextra: *a")) is .Err(_)
+    assert (try merge_kubeconfigs(BASE, "users: {}")) is .Err(_)
+    assert (try merge_kubeconfigs(BASE, "users: [{name: '', user: {}}]")) is .Err(_)
+    assert (try merge_kubeconfigs(BASE, "kind: Secret")) is .Err(_)
+    assert (try merge_kubeconfigs(BASE, "contexts: [{name: broken, context: {cluster: absent}}]")) is .Err(_)
+}
+
+test "import rebases selected file references only" {
+    let input = """
+clusters: [{name: c, cluster: {server: https://example.invalid, certificate-authority: ca.pem}}]
+users:
+- name: u
+  user:
+    client-key: key.pem
+    client-certificate: /etc/cert.pem
+    tokenFile: tokens/api
+    exec: {command: ./auth/login, args: [relative-arg]}
+"""
+    let doc = parse_config(rebase_import(input, "/imports/team")?)?
+    let c = entry_body(doc, "clusters", "c", "cluster")?
+    let u = entry_body(doc, "users", "u", "user")?
+    assert field(doc, c, "certificate-authority")? == "/imports/team/ca.pem"
+    assert field(doc, u, "client-key")? == "/imports/team/key.pem"
+    assert field(doc, u, "client-certificate")? == "/etc/cert.pem"
+    assert field(doc, u, "tokenFile")? == "/imports/team/tokens/api"
+    let exec = doc.get(u, "exec") ?? u
+    assert field(doc, exec, "command")? == "/imports/team/auth/login"
+    let args = doc.get(exec, "args") ?? exec
+    assert scalar(doc, child(doc, args, 0)?)? == "relative-arg"
+}
+
+test "switch requires explicit production confirmation and changes only target namespace" {
+    assert (try switch_context(BASE, "PROD-eu", .None, false)) is .Err(.ProductionConfirmationRequired)
+    assert (try switch_context(BASE, "missing", .None, true)) is .Err(.InvalidContext)
+    let doc = parse_config(switch_context(BASE, "PROD-eu", .Some("monitoring"), true)?)?
+    assert current_context(doc)? == "PROD-eu"
+    let rows = contexts(doc)?
+    assert rows[0].namespace_name == "sandbox"
+    assert rows[1].namespace_name == "monitoring"
+    let reset = parse_config(switch_context(BASE, "dev", .Some(""), false)?)?
+    assert contexts(reset)?[0].namespace_name == ""
+}
+
+priv const SAFE_IMPORT: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: qa
+  cluster:
+    server: https://qa.example.invalid
+users:
+- name: qa
+  user:
+    token: qa-token
+contexts:
+- name: qa
+  context:
+    cluster: qa
+    user: qa
+current-context: qa
+"""
+
+test "MemFs merge writes backup and overlapping credentials" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.kube")?
+        std.sys.Fs.make_dir_all("/incoming")?
+        std.sys.write_text("/home/.kube/config", BASE)?
+        std.sys.write_text("/incoming/new.yaml", SAFE_IMPORT)?
+        merge_file("/home/.kube/config", "/incoming/new.yaml")?
+        assert read_config("/home/.kube/config.bak")? == BASE
+        let config = read_config("/home/.kube/config")?
+        let doc = parse_config(config)?
+        assert contexts(doc)?.len() == 3
+        assert field(doc, entry_body(doc, "users", "team", "user")?, "token")? == "old-token"
+    }
+}
+
+test "MemFs merge refuses auth plugins and leaves the original config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.kube")?
+        std.sys.Fs.make_dir_all("/incoming")?
+        std.sys.write_text("/home/.kube/config", BASE)?
+        std.sys.write_text("/incoming/plugin.yaml", IMPORT)?
+        let outcome: Option<()> = try merge_file("/home/.kube/config", "/incoming/plugin.yaml")
+        assert outcome.is_none()
+        assert read_config("/home/.kube/config")? == BASE
+        assert !std.sys.Fs.exists("/home/.kube/config.bak")?
+    }
+}
+
+test "relative import paths cannot escape the source directory" {
+    let input = """
+clusters: [{name: c, cluster: {server: https://example.invalid}}]
+users:
+- name: u
+  user:
+    client-key: ../../../.ssh/id_rsa
+"""
+    assert (try rebase_import(input, "/imports/team")) is .Err(.UnsafePath)
+}
+
+test "production lock covers prod, prd, and live tokens" {
+    assert is_production("PROD-eu")
+    assert is_production("prd")
+    assert is_production("live-eu")
+    assert !is_production("dev")
+    assert !is_production("delivery")
+}
+
+test "MemFs failed merge leaves original and backup unchanged" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.kube")?
+        std.sys.write_text("/home/.kube/config", BASE)?
+        std.sys.write_text("/home/.kube/bad", "users: [")?
+        let outcome: Option<()> = try merge_file("/home/.kube/config", "/home/.kube/bad")
+        assert outcome.is_none()
+        assert read_config("/home/.kube/config")? == BASE
+        assert !std.sys.Fs.exists("/home/.kube/config.bak")?
+    }
+}
+
+test "MemFs rejects stale picker snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let snapshot = read_config("/.kube/config")?
+        let newer = merge_kubeconfigs(BASE, IMPORT)?
+        std.sys.write_text("/.kube/config", newer)?
+        let result: Option<()> = try save_switch("/.kube/config", snapshot, "dev", .Some("new"), false)
+        assert result.is_none()
+        assert read_config("/.kube/config")? == newer
+        assert !std.sys.Fs.exists("/.kube/config.bak")?
+    }
+}
+
+test "quoted legacy YAML boolean strings remain quoted, plain values stay plain" {
+    let source = """
+users:
+- name: team
+  user:
+    token: "yes"
+    extension: {legacyBool: on, legacyNumber: 0b101, unicode: "über"}
+"""
+    let merged = merge_kubeconfigs(BASE, source)?
+    assert merged.contains("\"token\": \"yes\"")
+    assert merged.contains("\"legacyBool\": on")
+    assert merged.contains("\"legacyNumber\": 0b101")
+    assert merged.contains("über")
+}
+
+test "initial import never silently activates production" {
+    let input = switch_context(BASE, "PROD-eu", .None, true)?
+    let result = parse_config(merge_kubeconfigs(EMPTY_CONFIG, input)?)?
+    assert current_context(result)? == ""
+    assert contexts(result)?.len() == 2
+}

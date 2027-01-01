@@ -1,0 +1,276 @@
+namespace vena
+
+priv const SOURCE1: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: https://a.example.invalid, certificate-authority-data: Y2E=}
+users:
+- name: u
+  user: {token: secret-one}
+contexts:
+- name: dev
+  context: {cluster: c, user: u}
+current-context: dev
+"""
+
+priv const SOURCE2: str = """
+kind: Config
+apiVersion: v1
+clusters:
+- name: alias
+  cluster: {certificate-authority-data: Y2E=, server: https://a.example.invalid}
+users:
+- name: alias-user
+  user: {token: secret-one}
+contexts:
+- name: alias-context
+  context: {user: alias-user, cluster: alias, namespace: default}
+current-context: alias-context
+"""
+
+priv const COLLISION: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: https://b.example.invalid}
+users:
+- name: u
+  user: {token: secret-two}
+contexts:
+- name: dev
+  context: {cluster: c, user: u}
+current-context: dev
+"""
+
+priv const EXEC_CONFIG: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: e
+  cluster: {server: https://exec.example.invalid}
+users:
+- name: e
+  user: {exec: {command: not-run, args: ["--dangerous"], apiVersion: client.authentication.k8s.io/v1}}
+contexts:
+- name: e
+  context: {cluster: e, user: e}
+"""
+
+test "recursive discovery finds extensionless and YAML files, skips unrelated files and managed config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.kube")?
+        std.sys.Fs.make_dir_all("/home/u/deep/nested")?
+        std.sys.Fs.make_dir_all("/home/u/node_modules/test")?
+        std.sys.write_text("/home/u/.kube/config", SOURCE1)?
+        std.sys.write_text("/home/u/.kube/config.bak", SOURCE2)?
+        std.sys.write_text("/home/u/deep/nested/custom", SOURCE1)?
+        std.sys.write_text("/home/u/deep/config.yaml", SOURCE2)?
+        std.sys.write_text("/home/u/deep/bad.yaml", "kind: Config\napiVersion: v1\nclusters: [")?
+        std.sys.write_text("/home/u/deep/other.yaml", "kind: Deployment\napiVersion: apps/v1")?
+        std.sys.write_text("/home/u/node_modules/test/sample", SOURCE1)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        assert found.files.len() == 2
+        assert found.rejected.len() == 1
+        assert found.skipped_dirs == 1
+        let full = discover("/home/u", "/home/u/.kube/config", ScanOptions { all_dirs: true })?
+        assert full.files.len() == 3
+    }
+}
+
+test "organizer deduplicates alternate names and map order and default namespace" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/a", SOURCE1)?
+        std.sys.write_text("/home/u/b", SOURCE2)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        let p = plan_organization(EMPTY_CONFIG, found, "/home/u", OrganizeOptions { inspect_certs: false }, 0)?
+        assert p.duplicate_clusters == 1
+        assert p.duplicate_users == 1
+        assert p.duplicate_contexts == 1
+        let doc = parse_config(plan_yaml(p)?)?
+        assert contexts(doc)?.len() == 1
+        assert current_context(doc)? == ""
+        assert !plan_report(p, found).contains("secret-one")
+    }
+}
+
+test "same name distinct cluster/user/context preserved, active unchanged" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/other.yaml", COLLISION)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        let p = plan_organization(SOURCE1, found, "/home/u", OrganizeOptions { inspect_certs: false }, 0)?
+        let output = plan_yaml(p)?
+        let doc = parse_config(output)?
+        let rows = contexts(doc)?
+        assert rows.len() == 2
+        assert rows[0].name == "dev"
+        assert rows[1].name == "dev~2"
+        assert rows[1].cluster == "c~2"
+        assert rows[1].user == "u~2"
+        assert current_context(doc)? == "dev"
+    }
+}
+
+test "untrusted plugin configs are skipped unless explicitly accepted" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/plugin.yaml", EXEC_CONFIG)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        assert found.files[0].plugins
+        let p = plan_organization(EMPTY_CONFIG, found, "/home/u", OrganizeOptions { inspect_certs: false }, 0)?
+        assert p.skipped_plugins == 1
+        assert p.accepted.is_empty()
+        let trusted = plan_organization(EMPTY_CONFIG, found, "/home/u", OrganizeOptions { inspect_certs: false, trust_plugins: true }, 0)?
+        assert trusted.accepted.len() == 1
+        assert contexts(parse_config(plan_yaml(trusted)?)?)?.len() == 1
+    }
+}
+
+test "apply organization backs up managed config, verifies sources and leaves originals untouched" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.kube")?
+        std.sys.write_text("/home/u/.kube/config", SOURCE1)?
+        std.sys.write_text("/home/u/other.yaml", COLLISION)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        let p = plan_organization(SOURCE1, found, "/home/u", OrganizeOptions { inspect_certs: false }, 0)?
+        apply_organization("/home/u/.kube/config", .Some(SOURCE1), p, found)?
+        assert read_config("/home/u/.kube/config.bak")? == SOURCE1
+        assert read_config("/home/u/other.yaml")? == COLLISION
+        assert contexts(parse_config(read_config("/home/u/.kube/config")?)?)?.len() == 2
+        std.sys.write_text("/home/u/other.yaml", SOURCE2)?
+        let result: Option<()> = try apply_organization("/home/u/.kube/config", .Some(SOURCE1), p, found)
+        assert result.is_none()
+    }
+}
+
+test "scan budget stops auto application" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/a", SOURCE1)?
+        std.sys.write_text("/home/u/b", SOURCE2)?
+        let found = discover("/home/u", "/home/u/.kube/config", ScanOptions { max_configs: 1 })?
+        assert found.truncated
+        let p = plan_organization(EMPTY_CONFIG, found, "/home/u", OrganizeOptions { inspect_certs: false }, 0)?
+        let result: Option<()> = try apply_organization("/home/u/.kube/config", .None, p, found)
+        assert result.is_none()
+        assert !std.sys.Fs.exists("/home/u/.kube/config")?
+    }
+}
+
+test "OpenSSL dates and likely rotation comparison require same principal and valid newer date" {
+    let a = parse_openssl_date("Jan  1 11:00:00 2027 GMT") ?? 0
+    let b = parse_openssl_date("Jan  2 11:00:00 2027 GMT") ?? 0
+    let c = parse_openssl_date("Jan  3 11:00:00 2027 GMT") ?? 0
+    let d = parse_openssl_date("Jan  4 11:00:00 2027 GMT") ?? 0
+    assert a < b && b < c && c < d
+    assert parse_openssl_date("not a date").is_none()
+    let old = CertInfo { subject: "CN=u", issuer: "CN=ca", serial: "01", start: a, end: c }
+    let newer = CertInfo { subject: "CN=u", issuer: "CN=ca", serial: "02", start: b, end: d }
+    assert rotation(.Some(old.clone()), .Some(newer.clone()), b) == .IncomingNewer
+    assert rotation(.Some(newer.clone()), .Some(old.clone()), c) == .ExistingNewer
+    assert rotation(.Some(old.clone()), .Some(newer.clone()), a) != .IncomingNewer
+    assert rotation(.Some(old.clone()), .Some(newer.clone()), d) != .IncomingNewer
+    let other = CertInfo { subject: "CN=someone-else", issuer: "CN=ca", serial: "02", start: b, end: d }
+    assert rotation(.Some(old.clone()), .Some(other), b) == .Unrelated
+}
+
+test "optional embedding reads only bounded PEM material from within scan root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/ca.pem", "-----BEGIN CERTIFICATE-----\nZHVtbXk=\n-----END CERTIFICATE-----\n")?
+        let doc = parse_config("{server: https://a.example.invalid, certificate-authority: /home/u/ca.pem}")?
+        let body = embed_body(doc, root_of(doc)?, "cluster", "/home/u")?
+        assert body.contains("certificate-authority-data")
+        assert !body.contains("/home/u/ca.pem")
+        let foreign = parse_config("{certificate-authority: /outside/ca.pem}")?
+        assert embed_body(foreign, root_of(foreign)?, "cluster", "/home/u")?.contains("/outside/ca.pem")
+    }
+}
+
+test "discovery keeps kubeconfigs whose current-context is stale" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.kube/configs")?
+        std.sys.write_text("/home/u/.kube/config", SOURCE1)?
+        let stale = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: lab
+  cluster: {server: https://lab.example.invalid}
+users:
+- name: lab
+  user: {token: lab-token}
+contexts:
+- name: lab
+  context: {cluster: lab, user: lab}
+current-context: missing-context
+"""
+        std.sys.write_text("/home/u/.kube/configs/lab_config", stale)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        assert found.files.len() == 1
+        assert found.files[0].path == "/home/u/.kube/configs/lab_config"
+        assert found.rejected.is_empty()
+        assert current_context(parse_config(found.files[0].prepared)?)? == ""
+    }
+}
+
+test "scan report lists discovered files without secrets or writes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.kube")?
+        std.sys.write_text("/home/u/.kube/config", SOURCE1)?
+        std.sys.write_text("/home/u/other.yaml", SOURCE2)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        let report = scan_report(found)
+        assert report.contains("/home/u/other.yaml")
+        assert report.contains("1 kubeconfig file")
+        assert report.contains("Read-only scan")
+        assert !report.contains("secret-one")
+        assert !std.sys.Fs.exists("/home/u/.kube/config.bak")?
+        assert read_config("/home/u/.kube/config")? == SOURCE1
+    }
+}
+
+test "scan walks .kube first, skips Library, and ignores Helm notes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.aaa")?
+        std.sys.Fs.make_dir_all("/home/u/.kube/configs")?
+        std.sys.Fs.make_dir_all("/home/u/Library/mail")?
+        std.sys.Fs.make_dir_all("/home/u/zzz")?
+        std.sys.write_text("/home/u/.aaa/one.txt", "not a config")?
+        std.sys.write_text("/home/u/.aaa/two.txt", "not a config")?
+        std.sys.write_text("/home/u/.aaa/three.txt", "not a config")?
+        std.sys.write_text("/home/u/.aaa/four.txt", "not a config")?
+        std.sys.write_text("/home/u/.kube/configs/lab", SOURCE1)?
+        std.sys.write_text("/home/u/Library/mail/hidden.yaml", SOURCE2)?
+        std.sys.write_text("/home/u/zzz/NOTES.txt", "kind: Config\nclusters:\ncontexts:\nusers:\n{{ .Release.Name }}\n")?
+        let ticks: u64 = 0
+        let found = discover_live("/home/u", "/home/u/.kube/config", ScanOptions { max_files: 4 }, { _, _ => ticks += 1 })?
+        assert found.files.len() == 1
+        assert found.files[0].path == "/home/u/.kube/configs/lab"
+        assert found.rejected.is_empty()
+        assert ticks > 0
+        let full = discover("/home/u", "/home/u/.kube/config")?
+        assert full.files.len() == 1
+        assert full.skipped_dirs == 1
+        assert full.rejected.is_empty()
+        let all = discover("/home/u", "/home/u/.kube/config", ScanOptions { all_dirs: true })?
+        assert all.files.len() == 2
+    }
+}
+
+test "include selection limits consolidation to explicitly discovered paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/a", SOURCE1)?
+        std.sys.write_text("/home/u/b", SOURCE2)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        select_discovered(mut found, "/home/u", ["b"])?
+        assert found.files.len() == 1
+        assert found.filtered == 1
+        assert found.files[0].path == "/home/u/b"
+    }
+}

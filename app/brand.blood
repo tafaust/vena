@@ -1,0 +1,118 @@
+namespace vena
+
+pub fn brand_crimson() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xDC1F3Au32) }
+pub fn brand_carbon() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x090909u32) }
+pub fn brand_ink() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xE3E1DDu32) }
+pub fn brand_raised() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x1A1A1Au32) }
+
+priv const CRIMSON_ANSI: str = "\u{1b}[38;2;220;31;58m"
+priv const INK_ANSI: str = "\u{1b}[38;2;227;225;221m"
+priv const DIM_ANSI: str = "\u{1b}[2m"
+priv const BOLD_ANSI: str = "\u{1b}[1m"
+priv const RESET_ANSI: str = "\u{1b}[0m"
+
+pub fn brand_color_on() -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    std.sys.ColorMode.Auto.is_enabled(1)
+}
+
+priv fn paint(s: str, code: str, on: bool) -> str {
+    if !on { return s.clone() }
+    "$code$s$RESET_ANSI"
+}
+
+pub fn brand_mute(s: str, color: bool) -> str { paint(s, DIM_ANSI, color) }
+
+priv fn drop_row(art: str, color: bool) -> str {
+    paint(art, "$BOLD_ANSI$CRIMSON_ANSI", color)
+}
+
+pub fn brand_help(color: bool) -> str {
+    let name = paint("VENA", "$BOLD_ANSI$CRIMSON_ANSI", color)
+    let ver = paint("0.1.0", DIM_ANSI, color)
+    let tag = paint("Kubernetes has a circulatory system now.", INK_ANSI, color)
+    let line = paint("written in blood. built for kubernetes.", DIM_ANSI, color)
+    let d0 = drop_row("        ▄█▄", color)
+    let d1 = drop_row("      ▄█████▄", color)
+    let d2 = drop_row("    ▄█████████▄", color)
+    let d3 = drop_row("   ▄██▀█████▀▀██", color)
+    let d4 = drop_row("  █████ ▀██ ▄████", color)
+    let d5 = drop_row("  ███▄▀█  █▀ ▄███", color)
+    let d6 = drop_row("  ▀████▄ █▄████▀", color)
+    let d7 = drop_row("    ▀▀███████▀▀", color)
+    let out = "$d0\n$d1\n$d2      $name  $ver\n$d3     $tag\n$d4    $line\n$d5\n$d6\n$d7\n\n"
+    out.push(help_line("vena", "open the circulatory picker", color))
+    out.push(help_line("vena tui", "same picker, optional --namespace", color))
+    out.push(help_line("vena scan", "read-only discovery", color))
+    out.push(help_line("vena organize", "preview consolidation", color))
+    out.push(help_line("vena organize --apply", "write ~/.kube/config", color))
+    out.push(help_line("vena merge <file>", "import named entries", color))
+    out.push(help_line("vena verify", "check current credentials", color))
+    out.push(help_line("vena asr", "speech control for every command", color))
+    out.push("\n")
+    out.push(paint("  picker   j/k move    / search    enter switch    n namespace    q quit\n", DIM_ANSI, color))
+    out.push(paint("  production names need a separate y\n", DIM_ANSI, color))
+    out
+}
+
+priv fn help_line(cmd: str, desc: str, color: bool) -> str {
+    let name = cmd.clone()
+    while name.len() < 24 { name.push(" ") }
+    "  ${paint(name, CRIMSON_ANSI, color)}${paint(desc, INK_ANSI, color)}\n"
+}
+
+pub fn brand_version(color: bool) -> str {
+    let name = paint("vena", "$BOLD_ANSI$CRIMSON_ANSI", color)
+    "$name 0.1.0\n"
+}
+
+pub fn brand_note(label: str, body: str, color: bool) -> str {
+    let mark = paint("●", CRIMSON_ANSI, color)
+    let tag = paint(label, CRIMSON_ANSI, color)
+    "$mark $tag  $body\n"
+}
+
+priv fn pad_label(label: str) -> str {
+    let out = label.clone()
+    while out.len() < 8 { out.push(" ") }
+    out
+}
+
+pub fn brand_stat(label: str, value: str, color: bool) -> str {
+    let key = paint(pad_label(label), DIM_ANSI, color)
+    "  $key  $value\n"
+}
+
+pub fn brand_row(mark: str, body: str, color: bool) -> str {
+    let bullet = paint(mark, CRIMSON_ANSI, color)
+    "  $bullet $body\n"
+}
+
+pub fn brand_rule(color: bool) -> str {
+    let line = paint("────────────────────────────────────────", DIM_ANSI, color)
+    "  $line\n"
+}
+
+priv fn known_head(s: str) -> bool {
+    s.starts_with("-") || s == "help" || s == "tui" || s == "switch" ||
+    s == "merge" || s == "scan" || s == "organize" || s == "verify" || s == "asr"
+}
+
+priv fn user_args(args: Vec<str>) -> Vec<str> {
+    if args.is_empty() { return [] }
+    if known_head(args[0]) { return args.clone() }
+    args.slice(1, args.len())
+}
+
+pub fn wants_root_help(args: Vec<str>) -> bool {
+    let words = user_args(args)
+    if words.len() != 1 { return false }
+    let flag = words[0]
+    flag == "--help" || flag == "-h" || flag == "help"
+}
+
+pub fn wants_version(args: Vec<str>) -> bool {
+    let words = user_args(args)
+    if words.len() != 1 { return false }
+    let flag = words[0]
+    flag == "--version" || flag == "-V"
+}

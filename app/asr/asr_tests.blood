@@ -1,0 +1,67 @@
+namespace vena
+
+priv fn voice_row(name: str) -> ContextRow {
+    ContextRow { name: name.clone(), cluster: "c", user: "u", namespace_name: "" }
+}
+
+test "voice resolves unique spoken context names without a shell" {
+    let rows: Vec<ContextRow> = [voice_row("dev-eu"), voice_row("PROD-eu"), voice_row("staging-east")]
+    assert match_voice(rows, "Switch to dev EU.") == .Exact("dev-eu")
+    assert match_voice(rows, "select PROD EU") == .Exact("PROD-eu")
+    assert match_voice(rows, "wechsel zu staging east") == .Exact("staging-east")
+    assert match_voice(rows, "staging est") == .Fuzzy("staging-east")
+    assert match_voice(rows, "dev; rm -rf /") == .NoneFound
+    assert match_voice(rows, "delete all pods") == .NoneFound
+    assert match_voice(rows, "dev") == .NoneFound
+    assert match_voice(rows, "yes") == .NoneFound
+}
+
+test "voice parses closed commands without executing a shell" {
+    assert parse_voice("scan") == .Scan("")
+    assert parse_voice("Skin.") == .Scan("")
+    assert parse_voice("Skin cube.") == .Scan(".kube")
+    assert parse_voice("Scan cube.") == .Scan(".kube")
+    assert parse_voice("scans") == .Scan("")
+    assert parse_voice("scan something") == .Unknown
+    assert parse_voice("helm") == .Switch
+    assert parse_voice("Please scan downloads.") == .Scan("Downloads")
+    assert parse_voice("organize") == .Organize(false)
+    assert parse_voice("apply") == .Organize(true)
+    assert parse_voice("merge staging yaml") == .Merge("staging yaml")
+    assert parse_voice("verify") == .Verify
+    assert parse_voice("whoami") == .Verify
+    assert parse_voice("open picker") == .Picker
+    assert parse_voice("help") == .Help
+    assert parse_voice("quit") == .Quit
+    assert parse_voice("switch to staging") == .Switch
+    assert parse_voice("staging") == .Switch
+    assert parse_voice("dev; rm -rf /") == .Unknown
+    assert parse_voice("scan; reboot") == .Unknown
+}
+
+test "voice rejects alias collisions and close fuzzy candidates" {
+    let rows: Vec<ContextRow> = [voice_row("dev-eu"), voice_row("dev_eu"), voice_row("staging-east"), voice_row("staging-west")]
+    assert match_voice(rows, "dev eu") == .Ambiguous
+    assert match_voice(rows, "staging est") == .Ambiguous
+    assert match_voice(rows, "staging east") == .Exact("staging-east")
+    assert match_voice(rows, "") == .NoneFound
+    assert match_voice(rows, "staging east\nprod") == .NoneFound
+}
+
+test "MemFs voice selection uses normal write and production protection" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let snapshot = read_config("/.kube/config")?
+        let rows = contexts(parse_config(snapshot)?)?
+        assert match_voice(rows, "switch to PROD EU") == .Exact("PROD-eu")
+        assert (try switch_context(snapshot, "PROD-eu", .None, false)) is .Err(.ProductionConfirmationRequired)
+        // The rejected write didn't create a backup or change current context.
+        assert read_config("/.kube/config")? == snapshot
+        assert !std.sys.Fs.exists("/.kube/config.bak")?
+        save_switch("/.kube/config", snapshot, "PROD-eu", .Some("ops"), true)?
+        let next = read_config("/.kube/config")?
+        assert current_context(parse_config(next)?)? == "PROD-eu"
+        assert read_config("/.kube/config.bak")? == snapshot
+    }
+}

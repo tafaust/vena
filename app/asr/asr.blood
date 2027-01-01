@@ -1,0 +1,360 @@
+namespace vena
+
+/// A transcript can resolve to at most one existing context. No command execution.
+@derive(Eq, Show)
+pub enum VoiceMatch {
+    NoneFound,
+    Ambiguous,
+    Exact(str),
+    Fuzzy(str),
+}
+
+/// Closed spoken verbs. Transcripts never become a shell command.
+@derive(Eq, Show)
+pub enum VoiceIntent {
+    Quit,
+    Help,
+    Scan(str),
+    Organize(bool),
+    Merge(str),
+    Verify,
+    Picker,
+    Switch,
+    Unknown,
+}
+
+pub struct AsrOptions {
+    pub text: Option<str> = .None,
+    pub audio: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub helper: Option<str> = .None,
+    pub language: str = "en",
+    pub seconds: u64 = 15,
+    pub namespace_name: Option<str> = .None,
+    pub preview: bool = false,
+    pub yes: bool = false,
+}
+
+// Deliberately narrow alphabet. No shell metacharacters, controls or arbitrary
+// verbs. Separators may be spoken as spaces; isolated prefix words are optional.
+priv fn voice_key(input: str, transcript: bool) -> Option<str> {
+    if input.len() > 256 { return .None } // reject oversized transcripts
+    let raw = std.text.ascii_lower_str(input.trim())
+    if transcript {
+        for prefix in ["switch to ", "select ", "context ", "wechsel zu "] {
+            if raw.starts_with(prefix) {
+                raw = raw[prefix.len()..raw.len()].clone()
+                break
+            }
+        }
+        // Terminal punctuation produced by ASR is not part of a name.
+        if raw.ends_with(".") || raw.ends_with("!") || raw.ends_with("?") {
+            raw = raw[0..raw.len() - 1].clone()
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { // ASCII a-z, 0-9
+            out.push_byte(c)
+        } else if c != 32 && c != 45 && c != 95 && c != 46 && c != 47 && c != 58 { // ASCII space, '-', '_', '.', '/', ':'
+            return .None
+        }
+    }
+    if out.is_empty() { return .None }
+    let key = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(key)
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = []
+    for j in 0..b.len() + 1 { prev.push(j) }
+    for i in 0..a.len() {
+        let next: Vec<u64> = [i + 1]
+        for j in 0..b.len() {
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            next.push(std.num.min(std.num.min(prev[j + 1] + 1, next[j] + 1), prev[j] + cost))
+        }
+        prev = move next
+    }
+    prev[b.len()]
+}
+
+pub fn match_voice(rows: Vec<ContextRow>, transcript: str) -> VoiceMatch {
+    let .Some(key) = voice_key(transcript, true) else { return .NoneFound }
+    let best_name = ""
+    let best: u64 = 1000 // unmatched sentinel, larger than any accepted distance
+    let second: u64 = 1000
+    for row in rows {
+        let .Some(candidate) = voice_key(row.name, false) else { continue }
+        // Exact normalized aliases must be unique, even when case differs.
+        let n = std.num.max(key.len(), candidate.len()) - std.num.min(key.len(), candidate.len())
+        // A length gap above four cannot enter the accepted edit-distance window.
+        if n > 4 { continue } // length gap too large for the fuzzy window
+        let d = if key == candidate { 0u64 } else { edit_distance(key, candidate) }
+        if d < best {
+            second = best
+            best = d
+            best_name = row.name.clone()
+        } else if d < second { second = d }
+    }
+    if best == 0 {
+        if second == 0 { return .Ambiguous }
+        return .Exact(best_name)
+    }
+    let limit: u64 = if key.len() >= 9 { 2 } else if key.len() >= 5 { 1 } else { 0 } // longer names may drift by 1–2 edits
+    if best > limit { return .NoneFound }
+    if second < best + 2 { return .Ambiguous } // runner-up within 1 edit of the winner
+    .Fuzzy(best_name)
+}
+
+priv fn speech_clean(input: str) -> Option<str> {
+    if input.len() > 256 { return .None } // reject oversized transcripts
+    let raw = std.text.ascii_lower_str(input.trim())
+    if raw.ends_with(".") || raw.ends_with("!") || raw.ends_with("?") {
+        raw = raw[0..raw.len() - 1].clone()
+    }
+    for prefix in ["please ", "vena ", "can you ", "could you "] {
+        if raw.starts_with(prefix) {
+            raw = raw[prefix.len()..raw.len()].clone()
+            break
+        }
+    }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { continue } // ASCII a-z, 0-9
+        if c != 32 && c != 45 && c != 95 { return .None } // ASCII space, '-', '_'
+    }
+    if raw.is_empty() { return .None }
+    .Some(raw)
+}
+
+priv fn spoken_is(raw: str, phrases: [str]) -> bool {
+    for phrase in phrases {
+        if raw == phrase { return true }
+    }
+    false
+}
+
+priv fn rewrite_token(tok: str) -> str {
+    if tok == "skin" || tok == "skan" || tok == "scann" || tok == "sken" || tok == "scans" { return "scan" }
+    if tok == "cube" || tok == "cub" || tok == "cubes" || tok == "kubes" || tok == "kue" { return "kube" }
+    if tok == "organiser" { return "organize" }
+    if tok == "emerge" { return "merge" }
+    if tok == "piker" || tok == "picer" { return "picker" }
+    tok.clone()
+}
+
+priv fn rewrite_speech(raw: str) -> str {
+    let parts = raw.split(" ")
+    let out = ""
+    for part in parts {
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(rewrite_token(part))
+    }
+    out
+}
+
+priv fn command_stem(raw: str) -> bool {
+    raw == "scan" || raw.starts_with("scan ") ||
+    raw == "organize" || raw.starts_with("organize ") ||
+    raw == "apply" || raw == "merge" || raw.starts_with("merge ") ||
+    raw == "import" || raw.starts_with("import ") ||
+    raw == "verify" || raw == "picker" || raw == "help" || raw == "quit"
+}
+
+pub fn parse_voice(transcript: str) -> VoiceIntent {
+    let .Some(clean) = speech_clean(transcript) else { return .Unknown }
+    let raw = rewrite_speech(clean)
+    if spoken_is(raw, ["quit", "stop", "exit", "cancel", "goodbye", "beenden"]) { return .Quit }
+    if spoken_is(raw, ["help", "commands", "what can i say", "hilfe"]) { return .Help }
+    if spoken_is(raw, ["verify", "verify auth", "verify credentials", "whoami", "prufen", "pruefen"]) { return .Verify }
+    if spoken_is(raw, ["picker", "tui", "open picker", "open tui", "open vena"]) { return .Picker }
+    if raw == "merge" || raw == "import" { return .Unknown }
+    if raw.starts_with("merge ") { return .Merge(raw[6..raw.len()].clone()) } // drop "merge "
+    if raw.starts_with("import ") { return .Merge(raw[7..raw.len()].clone()) } // drop "import "
+    if spoken_is(raw, ["apply", "organize apply", "apply organize", "consolidate", "anwenden"]) {
+        return .Organize(true)
+    }
+    if spoken_is(raw, ["organize", "preview", "preview organize", "organisieren"]) {
+        return .Organize(false)
+    }
+    if spoken_is(raw, ["scan", "scan configs", "find configs", "discover", "discover configs", "scannen"]) {
+        return .Scan("")
+    }
+    if spoken_is(raw, ["scan downloads", "scan download"]) { return .Scan("Downloads") }
+    if spoken_is(raw, ["scan kube", "scan kubeconfig", "scan kubeconfigs"]) {
+        return .Scan(".kube")
+    }
+    if command_stem(raw) { return .Unknown }
+    .Switch
+}
+
+pub fn voice_help(color: bool) -> str {
+    let out = brand_note("voice", "say a command or a context name", color)
+    out.push(brand_stat("scan", "scan · scan downloads · scan kube", color))
+    out.push(brand_stat("plan", "organize · apply", color))
+    out.push(brand_stat("merge", "merge NAME", color))
+    out.push(brand_stat("check", "verify · picker · help · quit", color))
+    out.push(brand_stat("switch", "switch to CONTEXT", color))
+    out
+}
+
+pub fn match_merge_hint(found: Discovery, hint: str) -> Option<str> {
+    let .Some(key) = voice_key(hint, false) else { return .None }
+    let hit = ""
+    let hits: u64 = 0
+    for file in found.files {
+        let base = std.path.file_name(file.path) catch { std.NotFound => continue }
+        let stem = if base.ends_with(".yaml") { base[0..base.len() - 5].clone() } // drop ".yaml"
+            else if base.ends_with(".yml") { base[0..base.len() - 4].clone() } // drop ".yml"
+            else { base.clone() }
+        let .Some(name) = voice_key(stem, false) else { continue }
+        let .Some(full) = voice_key(base, false) else { continue }
+        if key == name || key == full {
+            hits += 1
+            hit = file.path.clone()
+        }
+    }
+    if hits == 1 { return .Some(hit) }
+    .None
+}
+
+pub fn confirm_phrase(prompt: str, expected: str) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { // stdin and stdout
+        std.sys.Stdio.eprintln("Keyboard confirmation required. Nothing changed.")
+        return false
+    }
+    std.sys.Stdio.write_out(prompt) catch { std.sys.IoError { .. } => return false }
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut answer, 64) catch { std.sys.IoError { .. } => return false } // confirmation line cap
+    let raw = answer.to_str() catch { std.Malformed { .. } => return false }
+    raw.trim() == expected
+}
+
+priv fn trusted_helper(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !std.path.is_abs(path) { return false }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File && (st.mode & 73u16) != 0
+}
+
+priv fn resolve_helper(opt: AsrOptions, home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if opt.helper is .Some(path) {
+        if trusted_helper(path) { return .Some(path.clone()) }
+        return .None
+    }
+    if std.sys.Env.var("VENA_ASR_HELPER") is .Some(path) {
+        if trusted_helper(path) { return .Some(path.clone()) }
+        return .None
+    }
+    if home.is_empty() { return .None }
+    let installed = std.path.join(home, ".local/bin/vena-asr")
+    if trusted_helper(installed) { return .Some(installed) }
+    .None
+}
+
+pub fn listen_once(opt: AsrOptions) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    recognize(opt)
+}
+
+priv fn recognize(opt: AsrOptions) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if opt.text is .Some(t) { return .Some(t.clone()) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let lang = std.text.ascii_lower_str(opt.language)
+    let default_model = if lang == "de" || lang == "fr" { "de" } else { "en" }
+    let model = opt.model.clone() ?? (std.sys.Env.var("VENA_ASR_MODEL") ?? std.path.join(home, ".local/share/vena/models/$default_model"))
+    let .Some(helper) = resolve_helper(opt, home) else {
+        std.sys.Stdio.eprintln("Could not run vena-asr. Install the optional helper and local model; see README.")
+        return .None
+    }
+    if !opt.audio.is_some() {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { // stdin and stdout
+            std.sys.Stdio.eprintln("Microphone mode requires a terminal; use --audio for a recording.")
+            return .None
+        }
+        std.sys.Stdio.eprintln("Speak a command. Waiting for speech.")
+    }
+    let command = std.sys.command(helper)
+    command.stderr = .Inherit
+    command.args = ["--model", model, "--language", opt.language.clone(), "--seconds", "${opt.seconds}"]
+    if opt.audio is .Some(audio) {
+        command.args.push("--audio")
+        command.args.push(audio.clone())
+    }
+    command.timeout_ns = 120_000_000_000 // 120s helper timeout
+    let output = std.sys.run_bytes(command, 16_384) catch { // 16 KiB helper stdout cap
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Could not run vena-asr. Install the optional helper and local model; see README.")
+            return .None
+        },
+    }
+    if output.status != (.Code { code: 0 }) {
+        return .None
+    }
+    if output.stdout.len() > 1024 { return .None } // transcript cap
+    let result = output.stdout.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(result.trim().clone())
+}
+
+pub fn asr_switch(path: str, opt: AsrOptions, transcript: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { KubeError, std.sys.IoError } {
+    if opt.namespace_name is .Some(ns) {
+        if !valid_namespace(ns) { fail .InvalidConfig }
+    }
+    let snapshot = read_config(path)?
+    let doc = parse_config(snapshot)?
+    validate_references(doc)?
+    let rows = contexts(doc)?
+    let found = match_voice(rows, transcript)
+    let target = ""
+    let fuzzy = false
+    match found {
+        .NoneFound => {
+            std.sys.Stdio.eprintln("${brand_note("voice", "No safe command or context match. Say help.", brand_color_on())}")
+            return 2
+        },
+        .Ambiguous => {
+            std.sys.Stdio.eprintln("${brand_note("voice", "Ambiguous context match. Nothing changed; use vena tui.", brand_color_on())}")
+            return 2
+        },
+        .Exact(name) => target = name.clone(),
+        .Fuzzy(name) => {
+            target = name.clone()
+            fuzzy = true
+        },
+    }
+    let prod = is_production(target)
+    let kind = if fuzzy { "fuzzy match" } else { "exact match" }
+    let warning = if prod { " [PRODUCTION]" } else { "" }
+    let color = brand_color_on()
+    std.sys.Stdio.write_out(brand_note("voice", "$kind$warning", color))?
+    std.sys.Stdio.write_out(brand_stat("context", terminal.sanitize(target), color))?
+    if opt.preview { return 0 }
+    // --yes is safe only for unique exact non-production matches. Fuzzy and
+    // production matches always require a separate keyboard confirmation.
+    let confirmed = false
+    if !(opt.yes && !prod && !fuzzy) {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { // stdin and stdout
+            std.sys.Stdio.eprintln("Keyboard confirmation required. Nothing changed.")
+            return 2
+        }
+        if prod {
+            std.sys.Stdio.write_out("PRODUCTION: type SWITCH and press Enter to confirm: ")?
+        } else {
+            std.sys.Stdio.write_out("Type y and press Enter to switch: ")?
+        }
+        let answer = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in_max(mut answer, 64)? // confirmation line cap
+        let raw = answer.to_str() catch { std.Malformed { .. } => return 2 }
+        let expected = if prod { "SWITCH" } else { "y" }
+        if raw.trim() != expected {
+            std.sys.Stdio.write_out("Cancelled. Nothing changed.\n")?
+            return 0
+        }
+        confirmed = prod
+    }
+    save_switch(path, snapshot, target, opt.namespace_name, confirmed)?
+    std.sys.Stdio.write_out(brand_note("pulse", "Switched to ${terminal.sanitize(target)}", brand_color_on()))?
+    0
+}

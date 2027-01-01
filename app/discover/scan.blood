@@ -1,0 +1,268 @@
+namespace vena
+
+pub struct FoundConfig {
+    pub path: str,
+    pub original: str,
+    pub prepared: str,
+    pub plugins: bool,
+}
+
+pub struct Discovery {
+    pub files: Vec<FoundConfig> = [],
+    pub visited: u64 = 0,
+    pub directories: u64 = 0,
+    pub unreadable: u64 = 0,
+    pub filtered: u64 = 0,
+    pub skipped_dirs: u64 = 0,
+    pub rejected: Vec<str> = [],
+    pub truncated: bool = false,
+    pub total_bytes: u64 = 0,
+}
+
+@derive(Copy)
+pub struct ScanOptions {
+    pub all_dirs: bool = false,
+    pub max_files: u64 = 2_000_000,
+    pub max_configs: u64 = 512,
+    pub max_total_bytes: u64 = 67_108_864,
+}
+
+priv fn skipped_directory(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == ".cache" ||
+    name == ".Trash" || name == ".npm" || name == ".pnpm-store" ||
+    name == ".gradle" || name == ".cargo" || name == ".rustup" ||
+    name == "__pycache__" || name == ".venv" || name == "Library"
+}
+
+priv fn candidate_name(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n.contains("kubeconfig") || n.contains("kubectl") || n == "config" ||
+    n.ends_with(".yaml") || n.ends_with(".yml") || n.ends_with(".json")
+}
+
+priv fn hint(text: str) -> bool {
+    let clusters = text.contains("clusters:") || text.contains("\"clusters\":")
+    let contexts = text.contains("contexts:") || text.contains("\"contexts\":")
+    let kind = text.contains("kind: Config") || text.contains("kind: \"Config\"") ||
+        (text.contains("\"kind\":") && text.contains("\"Config\""))
+    (clusters && contexts) || (kind && (clusters || contexts || text.contains("users:") ||
+        text.contains("\"users\":")))
+}
+
+priv fn peek_file(path: str, max_prefix: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len > MAX_CONFIG_BYTES { return "" }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_some_max(fd, mut bytes, max_prefix)?
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn structural_config(doc: yaml.Doc) -> bool fails { KubeError } {
+    let root = root_of(doc)?
+    let kind = optional_field(doc, root, "kind")?
+    let api = optional_field(doc, root, "apiVersion")?
+    let has_clusters = doc.get(root, "clusters").is_some()
+    let has_users = doc.get(root, "users").is_some()
+    let has_contexts = doc.get(root, "contexts").is_some()
+    (kind == "Config" && api == "v1" && (has_clusters || has_users || has_contexts)) ||
+    (has_clusters && has_users && has_contexts)
+}
+
+priv fn inspect_candidate(path: str, original: str) -> FoundConfig fails { KubeError } {
+    let doc = parse_config(original)?
+    if !structural_config(doc)? { fail .InvalidConfig }
+    let dir = std.path.parent(path) catch { _ => fail .UnsafePath }
+    // Normalize duplicate entries within the source and reject incomplete/dangling configs.
+    let rebased = rebase_import(original, dir)?
+    let prepared = merge_kubeconfigs(EMPTY_CONFIG, rebased)?
+    let parsed = parse_config(prepared)?
+    FoundConfig { path: path.clone(), original: original.clone(), prepared, plugins: uses_auth_plugin(parsed)? }
+}
+
+pub fn discover(root: str, target: str, opt: ScanOptions = ScanOptions {}) -> Discovery
+    needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    discover_live(root, target, opt, { _, _ => () })?
+}
+
+pub fn discover_live(root: str, target: str, opt: ScanOptions, tick: (Discovery, str) -> ()) -> Discovery
+    needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    if !std.path.is_abs(root) { fail .UnsafePath }
+    let root_st = std.sys.Fs.lstat(root)?
+    if root_st.kind != .Dir { fail .UnsafePath }
+    let scan = Discovery {}
+    let pending: Vec<str> = [root.clone()]
+    let priority: Vec<str> = []
+    let next: u64 = 0
+    let pnext: u64 = 0
+    tick(scan, root)
+    while pnext < priority.len() || next < pending.len() {
+        let dir = if pnext < priority.len() {
+            let path = priority[pnext].clone()
+            pnext += 1
+            path
+        } else {
+            let path = pending[next].clone()
+            next += 1
+            path
+        }
+        if scan.directories >= opt.max_files {
+            scan.truncated = true
+            scan.files.sort_by { a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } }
+            return scan
+        }
+        scan.directories += 1
+        tick(scan, dir)
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => {
+                scan.unreadable += 1
+                continue
+            },
+        }
+        // Visit a .kube child before sibling trees so a later cap still reports managed configs.
+        let queued_kube = false
+        for entry in entries {
+            if queued_kube { break }
+            if entry.name != ".kube" || entry.kind != .Dir { continue }
+            let kube = std.path.join(dir, entry.name)
+            let st = std.sys.Fs.lstat(kube) catch { std.sys.IoError { .. } => {
+                scan.unreadable += 1
+                continue
+            } }
+            if st.kind == .Dir {
+                priority.push(kube)
+                queued_kube = true
+            }
+        }
+        for entry in entries {
+            if scan.visited >= opt.max_files || scan.files.len() >= opt.max_configs ||
+                scan.total_bytes >= opt.max_total_bytes {
+                scan.truncated = true
+                scan.files.sort_by { a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } }
+                return scan
+            }
+            let path = std.path.join(dir, entry.name)
+            if path == target || path == "${target}.bak" { continue }
+            if entry.kind == .Dir {
+                if queued_kube && entry.name == ".kube" { continue }
+                if !opt.all_dirs && skipped_directory(entry.name) {
+                    scan.skipped_dirs += 1
+                    continue
+                }
+                // Refuse a directory which was replaced by a symlink.
+                let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { scan.unreadable += 1
+                    continue
+                } }
+                if st.kind == .Dir {
+                    if dir.ends_with("/.kube") || dir.contains("/.kube/") { priority.push(path) }
+                    else { pending.push(path) }
+                }
+                continue
+            }
+            if entry.kind != .File { continue }
+            scan.visited += 1
+            if scan.visited % 128 == 0 { tick(scan, dir) }
+            let prefix = peek_file(path, if candidate_name(entry.name) { 65_536 } else { 8_192 }) catch { std.sys.IoError { .. } => { scan.unreadable += 1
+                continue
+            } }
+            if !hint(prefix) && !candidate_name(entry.name) { continue }
+            if prefix.is_empty() { continue }
+            // Avoid parsing arbitrary YAML/JSON unless its content resembles a kubeconfig.
+            let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { scan.unreadable += 1
+                continue
+            } }
+            if !hint(prefix) && st.len <= 65_536 { continue }
+            let read: Option<str> = try read_config(path)
+            let .Some(original) = read else {
+                scan.unreadable += 1
+                continue
+            }
+            if !hint(original) { continue }
+            let candidate: Option<FoundConfig> = try inspect_candidate(path, original)
+            let .Some(found) = candidate else {
+                if candidate_name(entry.name) { scan.rejected.push(path.clone()) }
+                continue
+            }
+            let bytes = found.original.len() + found.prepared.len()
+            if bytes > opt.max_total_bytes - scan.total_bytes {
+                scan.truncated = true
+                scan.files.sort_by { a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } }
+                return scan
+            }
+            scan.total_bytes += bytes
+            scan.files.push(move found)
+            tick(scan, dir)
+        }
+    }
+    scan.files.sort_by { a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } }
+    scan
+}
+
+pub fn select_discovered(mut discovered: Discovery, root: str, include: Vec<str>)
+    needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    if include.is_empty() { return }
+    let chosen: Vec<str> = []
+    for arg in include {
+        let absolute = if std.path.is_abs(arg) { arg.clone() } else { std.path.join(root, arg) }
+        let path = std.path.resolve(absolute)?
+        let exists = for file in discovered.files {
+            if file.path == path { break true }
+        } else { false }
+        if !exists { fail .InvalidConfig }
+        if !chosen.contains(path) { chosen.push(path) }
+    }
+    let selected: Vec<FoundConfig> = []
+    for file in discovered.files {
+        if chosen.contains(file.path) { selected.push(file.clone()) }
+    }
+    discovered.filtered = discovered.files.len() - selected.len()
+    discovered.files = selected
+}
+
+pub fn scan_report(found: Discovery, root: str = "", color: bool = false) -> str {
+    let noun = if found.files.len() == 1 { "kubeconfig file" } else { "kubeconfig files" }
+    let cached = if found.skipped_dirs == 1 { "cached directory" } else { "cached directories" }
+    let unreadable = if found.unreadable == 1 { "unreadable file" } else { "unreadable files" }
+    let out = "\n"
+    if !root.is_empty() {
+        out.push(brand_stat("root", terminal.sanitize(root), color))
+    }
+    out.push(brand_stat("found", "${found.files.len()} $noun", color))
+    out.push(brand_stat("walked", "${found.visited} files in ${found.directories} directories", color))
+    out.push(brand_stat("skipped", "${found.skipped_dirs} $cached · ${found.unreadable} $unreadable", color))
+    if found.truncated {
+        out.push(brand_stat("cap", "scan stopped; results may be incomplete. Narrow --root.", color))
+    }
+    out.push("\n")
+    out.push(brand_rule(color))
+    if found.files.is_empty() {
+        out.push(brand_row("○", brand_mute("No kubeconfig files matched.", color), color))
+    }
+    for file in found.files {
+        let plugin = if file.plugins { "  [auth-plugin]" } else { "" }
+        let path = terminal.sanitize(file.path)
+        out.push(brand_row("●", "$path$plugin", color))
+    }
+    for path in found.rejected {
+        out.push(brand_row("×", "[invalid/unsupported] ${terminal.sanitize(path)}", color))
+    }
+    out.push(brand_rule(color))
+    out.push(brand_mute("  Read-only scan. No files changed.\n", color))
+    out
+}
+
+priv fn clip_progress_path(path: str) -> str {
+    if path.len() <= 48 { return path.clone() }
+    let start = path.floor_char_boundary(path.len() - 47)
+    "…${path[start..path.len()]}"
+}
+
+pub fn scan_progress_line(found: Discovery, dir: str, color: bool) -> str {
+    let shown = terminal.sanitize(clip_progress_path(dir))
+    let body = "${found.files.len()} kubeconfigs   ${found.visited} files   $shown"
+    if !color { return "\r  $body\u{1b}[K" }
+    "\r  \u{1b}[38;2;220;31;58m${found.files.len()} kubeconfigs\u{1b}[0m   ${found.visited} files   \u{1b}[2m$shown\u{1b}[0m\u{1b}[K"
+}
+
+pub fn scan_progress_clear() -> str { "\r\u{1b}[K" }

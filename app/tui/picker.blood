@@ -1,0 +1,324 @@
+namespace vena
+
+@derive(Copy)
+pub enum PickerMsg {
+    Unused,
+}
+
+pub struct Picker {
+    pub rows: Vec<ContextRow>,
+    pub list: tui.VList,
+    pub selected: u64,
+    pub active: str,
+    pub namespace_override: Option<str> = .None,
+    pub editing: bool = false,
+    pub draft: str = "",
+    pub pending_prod: bool = false,
+    pub confirmed_prod: bool = false,
+    pub accepted: bool = false,
+    pub viewport: i64 = 10,
+    pub query: str = "",
+    pub searching: bool = false,
+    pub visible: Vec<u64> = [],
+    pub now: i64 = 0,
+}
+
+priv fn matches_query(row: ContextRow, query: str) -> bool {
+    if query.is_empty() { return true }
+    let hay = std.text.ascii_lower_str("${row.name} ${row.cluster} ${row.namespace_name}")
+    hay.contains(query)
+}
+
+priv fn rebuild_visible(mut p: Picker) {
+    p.visible.clear()
+    let query = std.text.ascii_lower_str(p.query)
+    for i in 0..p.rows.len() {
+        if matches_query(p.rows[i], query) { p.visible.push(i) }
+    }
+    p.list = tui.VList.new(p.visible.len())
+    for _ in 0..p.visible.len() {
+        let _ = p.list.push(1)
+    }
+    if p.visible.is_empty() { p.selected = 0 }
+    else if p.selected >= p.visible.len() { p.selected = p.visible.len() - 1 }
+}
+
+priv fn selected_row(p: Picker) -> Option<ContextRow> {
+    if p.visible.is_empty() { return .None }
+    .Some(p.rows[p.visible[p.selected]].clone())
+}
+
+pub fn picker_from_text(text: str, ns: Option<str> = .None) -> Picker fails { KubeError } {
+    let doc = parse_config(text)?
+    validate_references(doc)?
+    let rows = contexts(doc)?
+    if rows.is_empty() { fail .NoContext }
+    if ns is .Some(value) {
+        if !valid_namespace(value) { fail .InvalidConfig }
+    }
+    let active = current_context(doc)?
+    let list = tui.VList.new(rows.len())
+    let visible: Vec<u64> = []
+    let selected: u64 = 0
+    for i in 0..rows.len() {
+        let _ = list.push(1)
+        visible.push(i)
+        if rows[i].name == active { selected = i }
+    }
+    Picker { rows, list, selected, active, namespace_override: ns.clone(), visible }
+}
+
+pub fn valid_namespace(ns: str) -> bool {
+    if ns.is_empty() { return true }
+    if ns.len() > 63 || ns.starts_with("-") || ns.ends_with("-") { return false }
+    for i in 0..ns.len() {
+        let c = ns.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ensure_visible(mut p: Picker) {
+    if p.visible.is_empty() { return }
+    let top = p.list.top(p.selected)
+    let off = p.list.offset()
+    if top < off { p.list.scroll_to(top, p.viewport) }
+    if top >= off + p.viewport { p.list.scroll_to(top - p.viewport + 1, p.viewport) }
+}
+
+priv fn chrome_rows(p: Picker) -> i64 {
+    let extra = if p.searching || !p.query.is_empty() { 1i64 } else { 0i64 }
+    14 + extra
+}
+
+pub fn draw_picker(mut p: Picker, mut v: tui.View<PickerMsg>) {
+    p.viewport = std.num.max(1i64, v.rows.to_i64() - chrome_rows(p))
+    ensure_visible(mut p)
+    let range = p.list.visible_range(p.viewport, 0)
+    let carbon = brand_carbon()
+    let crimson = brand_crimson()
+    let ink = brand_ink()
+    let raised = brand_raised()
+    v.col(width: .Fill, height: .Fill, padding: .all(1), background: carbon) { mut v =>
+        v.rich(width: .Fill) { mut v =>
+            v.span("      ▄█▄        ", foreground: crimson, bold: true)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span("    ▄█████▄      ", foreground: crimson, bold: true)
+            v.span("VENA", foreground: crimson, bold: true)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span("  ▄█████████▄    ", foreground: crimson, bold: true)
+            v.span("Select context", foreground: ink, bold: true)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span(" ▄██▀█████▀▀██   ", foreground: crimson, bold: true)
+            v.span("current  ", foreground: ink, dim: true)
+            v.span(terminal.sanitize(p.active), foreground: ink)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span("█████ ▀██ ▄████  ", foreground: crimson, bold: true)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span("███▄▀█  █▀ ▄███  ", foreground: crimson, bold: true)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span("▀████▄ █▄████▀   ", foreground: crimson, bold: true)
+        }
+        v.rich(width: .Fill) { mut v =>
+            v.span("  ▀▀███████▀▀    ", foreground: crimson, bold: true)
+        }
+        v.divider(foreground: crimson)
+        if p.searching || !p.query.is_empty() {
+            v.text("Search: ${terminal.sanitize(p.query)}_", foreground: crimson, bold: true, width: .Fill)
+        }
+        if p.visible.is_empty() {
+            v.text("No matching contexts.", foreground: ink, dim: true, width: .Fill)
+        }
+        for i in range.first..range.end {
+            let r = p.rows[p.visible[i]]
+            let selected = i == p.selected
+            let marker = if selected { "▌" } else { " " }
+            let pulse = if r.name == p.active { "●" } else { "○" }
+            let prod = if is_production(r.name) { " [PROD]" } else { "" }
+            let ns = if r.namespace_name.is_empty() { "default" } else { terminal.sanitize(r.namespace_name) }
+            let cluster = if r.cluster.is_empty() { "-" } else { terminal.sanitize(r.cluster) }
+            let expiry = expiry_label(r.cert_end, p.now)
+            let fg = if selected || is_production(r.name) { crimson } else { ink }
+            let bg = if selected { raised } else { carbon }
+            v.text("$marker $pulse ${terminal.sanitize(r.name)}$prod  |  $cluster  |  $ns$expiry", foreground: fg, background: bg, bold: selected, width: .Fill)
+        }
+        let override_text = if p.namespace_override is .Some(n) {
+            if n.is_empty() { "default (reset)" } else { n }
+        } else { "unchanged" }
+        if p.pending_prod {
+            v.text("PRODUCTION: press y to switch, any other key cancels", foreground: ink, background: crimson, bold: true, width: .Fill)
+        } else if p.editing {
+            v.text("Namespace: ${p.draft}_", foreground: crimson, bold: true, width: .Fill)
+            v.text("Enter accepts; Esc cancels; empty resets", foreground: ink, dim: true, width: .Fill)
+        } else if p.searching {
+            v.text("Type to filter  Enter switch  Esc clear search", foreground: ink, dim: true, width: .Fill)
+        } else {
+            v.text("Namespace override: $override_text", foreground: ink, dim: true, width: .Fill)
+            v.text("j/k move   / search   enter switch   n namespace   q quit", foreground: ink, dim: true, width: .Fill)
+        }
+    }
+}
+
+priv fn search_char(code: u32) -> bool {
+    (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z') ||
+    (code >= '0' && code <= '9') || code == '-' || code == '_' ||
+    code == '.' || code == '/' || code == ':' || code == ' '
+}
+
+priv fn push_search(mut p: Picker, code: u32) {
+    if p.query.len() >= 64 { return }
+    let one: [u8; 1] = [code.to_u8()]
+    p.query.push(std.text.from_utf8_slice(one) ?? "")
+    rebuild_visible(mut p)
+}
+
+pub fn picker_key(mut p: Picker, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if mods != 0 { return .None }
+
+    if p.pending_prod {
+        // A separate physical keypress is necessary; a repeated Enter cannot confirm.
+        p.pending_prod = false
+        if code == 'y' && kind == terminal.KEY_PRESS {
+            p.confirmed_prod = true
+            p.accepted = true
+            return .Quit
+        }
+        return .Redraw
+    }
+
+    if p.editing {
+        if code == terminal.KEY_ESCAPE {
+            p.editing = false
+        } else if code == terminal.KEY_ENTER {
+            if valid_namespace(p.draft) {
+                p.namespace_override = .Some(p.draft.clone())
+                p.editing = false
+            }
+        } else if code == terminal.KEY_BACKSPACE {
+            if !p.draft.is_empty() { p.draft = p.draft[0..p.draft.len() - 1].clone() }
+        } else if ((code >= 'a' && code <= 'z') || (code >= '0' && code <= '9') || code == '-') && p.draft.len() < 63 {
+            let one: [u8; 1] = [code.to_u8()]
+            p.draft.push(std.text.from_utf8_slice(one) ?? "")
+        }
+        return .Redraw
+    }
+
+    if p.searching {
+        if code == terminal.KEY_ESCAPE {
+            p.searching = false
+            p.query = ""
+            rebuild_visible(mut p)
+            return .Redraw
+        }
+        if code == terminal.KEY_BACKSPACE {
+            if !p.query.is_empty() {
+                p.query = p.query[0..p.query.len() - 1].clone()
+                rebuild_visible(mut p)
+            }
+            return .Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            if selected_row(p) is .Some(row) {
+                if is_production(row.name) {
+                    p.pending_prod = true
+                    return .Redraw
+                }
+                p.accepted = true
+                return .Quit
+            }
+            return .None
+        }
+        match code {
+            c if c == terminal.KEY_UP => if p.selected > 0 { p.selected -= 1 },
+            c if c == terminal.KEY_DOWN => if p.selected + 1 < p.visible.len() { p.selected += 1 },
+            c if c == terminal.KEY_HOME => p.selected = 0,
+            c if c == terminal.KEY_END => if !p.visible.is_empty() { p.selected = p.visible.len() - 1 },
+            c if c == terminal.KEY_PAGE_UP => p.selected = p.selected.saturating_sub(p.viewport.to_u64()),
+            c if c == terminal.KEY_PAGE_DOWN => if !p.visible.is_empty() {
+                p.selected = std.num.min(p.visible.len() - 1, p.selected + p.viewport.to_u64())
+            },
+            c if search_char(c) => {
+                push_search(mut p, c)
+                return .Redraw
+            },
+            _ => return .None,
+        }
+        ensure_visible(mut p)
+        return .Redraw
+    }
+
+    match code {
+        c if c == terminal.KEY_UP || c == 'k' => if p.selected > 0 { p.selected -= 1 },
+        c if c == terminal.KEY_DOWN || c == 'j' => if p.selected + 1 < p.visible.len() { p.selected += 1 },
+        c if c == terminal.KEY_HOME => p.selected = 0,
+        c if c == terminal.KEY_END => if !p.visible.is_empty() { p.selected = p.visible.len() - 1 },
+        c if c == terminal.KEY_PAGE_UP => p.selected = p.selected.saturating_sub(p.viewport.to_u64()),
+        c if c == terminal.KEY_PAGE_DOWN => if !p.visible.is_empty() {
+            p.selected = std.num.min(p.visible.len() - 1, p.selected + p.viewport.to_u64())
+        },
+        '/' => {
+            p.searching = true
+        },
+        'n' => {
+            if selected_row(p) is .Some(row) {
+                p.editing = true
+                p.draft = p.namespace_override.clone() ?? row.namespace_name.clone()
+            }
+        },
+        c if c == terminal.KEY_ESCAPE || c == 'q' => return .Quit,
+        c if c == terminal.KEY_ENTER => {
+            if selected_row(p) is .Some(row) {
+                if is_production(row.name) {
+                    p.pending_prod = true
+                } else {
+                    p.accepted = true
+                    return .Quit
+                }
+            }
+        },
+        _ => return .None,
+    }
+    ensure_visible(mut p)
+    .Redraw
+}
+
+pub fn run_picker(mut p: Picker) -> i32 needs {
+    std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    let config = tui.RunConfig { title: "vena", mouse: false }
+    let caps = terminal.caps_from_env()
+    if caps.color != std.sys.ColorDepth.Mono {
+        caps.color = .Truecolor
+        caps.force_truecolor = true
+    }
+    let rt = tui.Runtime.new<PickerMsg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    rt.theme.base = brand_carbon()
+    rt.theme.sunken = brand_carbon()
+    rt.theme.raised = brand_raised()
+    rt.theme.selected = brand_crimson()
+    rt.theme.text.foreground = brand_ink()
+    rt.theme.title.foreground = brand_crimson()
+    rt.theme.accent.foreground = brand_crimson()
+    rt.theme.danger.foreground = brand_crimson()
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    if !wake.is_open() { return 1 }
+    let inbox = std.sync.Channel.new<PickerMsg>(16)
+    defer std.sync.Channel.release(inbox)
+    tui.run(
+        mut rt, mut p, config, wake, inbox,
+        { mut s, mut v => draw_picker(mut s, mut v) },
+        { _, move _msg => .None },
+        { mut s, ev, _ => picker_key(mut s, ev) },
+    )
+}

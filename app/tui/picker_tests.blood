@@ -1,0 +1,162 @@
+namespace vena
+
+priv fn press(mut p: Picker, code: u32) -> tui.Action {
+    picker_key(mut p, .Key { code, mods: 0, kind: terminal.KEY_PRESS })
+}
+
+test "headless picker renders MemFs context list and current marker" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let p = picker_from_text(read_config("/.kube/config")?)?
+        let app = tui.TestApp.new<PickerMsg>(72, 22)
+        app.draw { mut v => draw_picker(mut p, mut v) }
+        assert app.contains("VENA")
+        assert app.contains("▄█████▄")
+        assert app.contains("▀████▄ █▄████▀")
+        assert app.contains("Select context")
+        assert app.contains("current")
+        assert app.contains("dev")
+        assert app.contains("dev")
+        assert app.contains("PROD-eu")
+        assert app.contains("[PROD]")
+        assert app.contains("dev")
+        assert app.contains("/ search")
+        assert app.contains("q quit")
+        let ansi = app.ansi_str()
+        assert ansi.contains("220;31;58") || ansi.contains("220:31:58")
+        assert ansi.contains("227;225;221") || ansi.contains("227:225:221")
+        assert ansi.contains("9;9;9") || ansi.contains("9:9:9")
+    }
+}
+
+test "MemFs picker cancels production unless separate y pressed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let snapshot = read_config("/.kube/config")?
+        let p = picker_from_text(snapshot)?
+        assert p.selected == 0
+        assert press(mut p, terminal.KEY_DOWN) == .Redraw
+        assert p.selected == 1
+        assert press(mut p, terminal.KEY_ENTER) == .Redraw
+        assert p.pending_prod
+        assert !p.accepted
+        assert press(mut p, terminal.KEY_ENTER) == .Redraw
+        assert !p.pending_prod
+        assert !p.accepted
+        assert read_config("/.kube/config")? == BASE
+        assert !std.sys.Fs.exists("/.kube/config.bak")?
+        assert press(mut p, terminal.KEY_ENTER) == .Redraw
+        assert press(mut p, 'y') == .Quit
+        assert p.confirmed_prod && p.accepted
+        save_switch("/.kube/config", snapshot, p.rows[p.selected].name, p.namespace_override, p.confirmed_prod)?
+        assert current_context(parse_config(read_config("/.kube/config")?)?)? == "PROD-eu"
+        assert read_config("/.kube/config.bak")? == BASE
+    }
+}
+
+test "picker edits namespace without shell or external calls" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let snapshot = read_config("/.kube/config")?
+        let p = picker_from_text(snapshot, .Some(""))?
+        assert press(mut p, 'n') == .Redraw
+        assert press(mut p, 'o') == .Redraw
+        assert press(mut p, 'p') == .Redraw
+        assert press(mut p, 's') == .Redraw
+        assert press(mut p, terminal.KEY_ENTER) == .Redraw
+        assert p.namespace_override == .Some("ops")
+        assert press(mut p, terminal.KEY_ENTER) == .Quit
+        assert p.accepted
+        save_switch("/.kube/config", snapshot, p.rows[p.selected].name, p.namespace_override, false)?
+        let rows = contexts(parse_config(read_config("/.kube/config")?)?)?
+        assert rows[0].namespace_name == "ops"
+    }
+}
+
+test "picker escape does not mutate MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let p = picker_from_text(read_config("/.kube/config")?)?
+        assert press(mut p, terminal.KEY_ESCAPE) == .Quit
+        assert !p.accepted
+        assert read_config("/.kube/config")? == BASE
+        assert !std.sys.Fs.exists("/.kube/config.bak")?
+    }
+}
+
+test "namespace override validates DNS labels" {
+    assert valid_namespace("")
+    assert valid_namespace("prod-app-1")
+    assert !valid_namespace("-prod")
+    assert !valid_namespace("prod-")
+    assert !valid_namespace("Prod")
+    assert !valid_namespace("a;rm")
+    assert !valid_namespace("foo.bar")
+}
+
+test "VList keeps active selection visible in a long context list" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        let config = "clusters: [{name: c, cluster: {server: https://example.invalid}}]\nusers: []\ncontexts:\n"
+        for i in 0..40 { config.push("- {name: context-$i, context: {cluster: c}}\n") }
+        config.push("current-context: context-39\n")
+        std.sys.write_text("/.kube/config", config)?
+        let p = picker_from_text(read_config("/.kube/config")?)?
+        let app = tui.TestApp.new<PickerMsg>(72, 22)
+        app.draw { mut v => draw_picker(mut p, mut v) }
+        assert p.selected == 39
+        assert p.list.offset() > 0
+        assert app.contains("context-39")
+        assert !app.contains("context-0 ")
+        assert press(mut p, terminal.KEY_HOME) == .Redraw
+        app.draw { mut v => draw_picker(mut p, mut v) }
+        assert p.selected == 0
+        assert p.list.offset() == 0
+        assert app.contains("context-0 ")
+    }
+}
+
+test "picker search filters contexts without changing files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let p = picker_from_text(read_config("/.kube/config")?)?
+        assert press(mut p, '/') == .Redraw
+        assert p.searching
+        assert press(mut p, 'p') == .Redraw
+        assert press(mut p, 'r') == .Redraw
+        assert press(mut p, 'o') == .Redraw
+        assert press(mut p, 'd') == .Redraw
+        assert p.visible.len() == 1
+        assert p.rows[p.visible[p.selected]].name == "PROD-eu"
+        let app = tui.TestApp.new<PickerMsg>(72, 24)
+        app.draw { mut v => draw_picker(mut p, mut v) }
+        assert app.contains("Search:")
+        assert app.contains("PROD-eu")
+        assert !app.contains("sandbox")
+        assert press(mut p, terminal.KEY_ESCAPE) == .Redraw
+        assert !p.searching
+        assert p.query.is_empty()
+        assert p.visible.len() == 2
+        assert read_config("/.kube/config")? == BASE
+    }
+}
+
+test "picker shows cluster and expiry labels when available" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.kube")?
+        std.sys.write_text("/.kube/config", BASE)?
+        let p = picker_from_text(read_config("/.kube/config")?)?
+        p.now = 1_800_000_000_000_000_000
+        p.rows[0].cert_end = .Some(1_700_000_000_000_000_000)
+        let app = tui.TestApp.new<PickerMsg>(90, 22)
+        app.draw { mut v => draw_picker(mut p, mut v) }
+        assert app.contains("dev")
+        assert app.contains("expired")
+        assert expiry_label(.Some(1_900_000_000_000_000_000), p.now).contains("exp")
+    }
+}

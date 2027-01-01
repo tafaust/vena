@@ -1,0 +1,486 @@
+namespace vena
+
+priv struct NamedRec {
+    name: str,
+    body: str,
+    extra: str,
+    signature: str,
+    cert: Option<CertInfo> = .None,
+    superseded: bool = false,
+    endpoint: str = "",
+    source: str = "",
+}
+
+priv struct ContextRec {
+    name: str,
+    cluster: str,
+    user: str,
+    body: str,
+    extra: str,
+    profile: str,
+}
+
+pub struct Plan {
+    priv clusters: Vec<NamedRec> = [],
+    priv users: Vec<NamedRec> = [],
+    priv contexts: Vec<ContextRec> = [],
+    priv extras: Vec<Entry> = [],
+    pub active: str = "",
+    pub notes: Vec<str> = [],
+    pub accepted: Vec<str> = [],
+    pub duplicate_clusters: u64 = 0,
+    pub duplicate_users: u64 = 0,
+    pub duplicate_contexts: u64 = 0,
+    pub rotations: u64 = 0,
+    priv rotation_keys: Vec<str> = [],
+    pub cert_candidates: u64 = 0,
+    pub cert_verified: u64 = 0,
+    pub conflicts: u64 = 0,
+    pub skipped_plugins: u64 = 0,
+}
+
+@derive(Copy)
+pub struct OrganizeOptions {
+    pub trust_plugins: bool = false,
+    pub prefer_newer_certs: bool = false,
+    pub inspect_certs: bool = true,
+    pub embed_certs: bool = false,
+}
+
+priv fn canonical_scalar(doc: yaml.Doc, id: yaml.NodeId) -> str fails { KubeError } {
+    if doc.is_null(id) { return "null" }
+    let raw = scalar(doc, id)?
+    if doc.scalar_style(id) != .Plain { return quote(raw) }
+    if doc.as_bool(id).is_some() || doc.as_i64(id).is_some() ||
+        doc.as_u64(id).is_some() || doc.as_f64(id).is_some() {
+        return raw
+    }
+    // YAML 1.1 special spellings may differ from strings in Kubernetes' decoder.
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "yes" || lower == "no" || lower == "y" || lower == "n" || lower == "on" || lower == "off" { return raw }
+    if !raw.is_empty() && raw.byte(0) >= '0' && raw.byte(0) <= '9' { return raw }
+    quote(raw)
+}
+
+priv fn canonical(doc: yaml.Doc, id: yaml.NodeId) -> str fails { KubeError } {
+    if doc.kind(id) == .Scalar { return canonical_scalar(doc, id)? }
+    if doc.kind(id) == .Map {
+        let keys: Vec<str> = []
+        let cur = doc.first_child(id)
+        while cur is .Some(k) {
+            keys.push(scalar(doc, k)?)
+            let .Some(v) = doc.next_child(id, k) else { fail .InvalidConfig }
+            cur = doc.next_child(id, v)
+        }
+        keys.sort()
+        let out = "{"
+        for key in keys {
+            if out.len() > 1 { out.push(",") }
+            out.push(quote(key))
+            out.push(":")
+            let .Some(v) = doc.get(id, key) else { fail .InvalidConfig }
+            out.push(canonical(doc, v)?)
+        }
+        out.push("}")
+        return out
+    }
+    if doc.kind(id) == .Seq {
+        let out = "["
+        let cur = doc.first_child(id)
+        while cur is .Some(n) {
+            if out.len() > 1 { out.push(",") }
+            out.push(canonical(doc, n)?)
+            cur = doc.next_child(id, n)
+        }
+        out.push("]")
+        return out
+    }
+    fail .UnsupportedYaml
+}
+
+priv fn signature(body: str, extra: str) -> str fails { KubeError } {
+    let doc = parse_config("{value: ${body}${extra}}")?
+    canonical(doc, root_of(doc)?)?
+}
+
+// Preserve unknown fields alongside the named member.
+priv fn extras_of(doc: yaml.Doc, entry: yaml.NodeId, member: str) -> str fails { KubeError } {
+    let out = ""
+    let cur = doc.first_child(entry)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(entry, k) else { fail .InvalidConfig }
+        if key != "name" && key != member {
+            out.push(", ")
+            out.push(quote(key))
+            out.push(": ")
+            out.push(render(doc, v)?)
+        }
+        cur = doc.next_child(entry, v)
+    }
+    out
+}
+
+priv fn named_exists(rows: Vec<NamedRec>, name: str) -> bool {
+    for row in rows { if row.name == name { return true } }
+    false
+}
+
+priv fn fresh_name(rows: Vec<NamedRec>, name: str) -> str {
+    if !named_exists(rows, name) { return name.clone() }
+    let i: u64 = 2
+    loop {
+        let candidate = "$name~$i"
+        if !named_exists(rows, candidate) { return candidate }
+        i += 1
+    }
+}
+
+priv fn context_exists(rows: Vec<ContextRec>, name: str) -> bool {
+    for row in rows { if row.name == name { return true } }
+    false
+}
+
+priv fn fresh_context(rows: Vec<ContextRec>, name: str) -> str {
+    if !context_exists(rows, name) { return name.clone() }
+    let i: u64 = 2
+    loop {
+        let candidate = "$name~$i"
+        if !context_exists(rows, candidate) { return candidate }
+        i += 1
+    }
+}
+
+priv fn note(mut p: Plan, message: str) {
+    p.notes.push(message.clone())
+}
+
+priv fn named_import(mut p: Plan, doc: yaml.Doc, section_key: str, root: str, source: str, opt: OrganizeOptions)
+    -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { KubeError } {
+    let aliases: Map<str, str> = Map.new()
+    let member = payload_key(section_key)
+    if section(doc, section_key)? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let name = named(doc, n, section_key)?
+            let .Some(id) = doc.get(n, member) else { fail .InvalidConfig }
+            let body = if opt.embed_certs { embed_body(doc, id, member, root)? } else { render(doc, id)? }
+            let extra = extras_of(doc, n, member)?
+            let sig = signature(body, extra)?
+            let existing: Option<str> = .None
+            if section_key == "clusters" {
+                for row in p.clusters {
+                    if row.signature == sig { existing = .Some(row.name.clone())
+                        break
+                    }
+                }
+            } else {
+                for row in p.users {
+                    if row.signature == sig { existing = .Some(row.name.clone())
+                        break
+                    }
+                }
+            }
+            if existing is .Some(alias) {
+                aliases.insert(name.clone(), alias.clone())
+                if section_key == "clusters" { p.duplicate_clusters += 1 }
+                else { p.duplicate_users += 1 }
+            } else if section_key == "clusters" {
+                let fresh = fresh_name(p.clusters, name)
+                let endpoint = optional_field(doc, id, "server")?
+                // Same URL with differing cluster security settings is never silently merged.
+                for row in p.clusters {
+                    if !endpoint.is_empty() && row.endpoint == endpoint {
+                        p.conflicts += 1
+                        note(mut p, "Cluster settings differ for ${terminal.sanitize(name)}; both kept.")
+                        break
+                    }
+                }
+                if fresh != name {
+                    p.conflicts += 1
+                    note(mut p, "Cluster name collision: ${terminal.sanitize(name)} -> ${terminal.sanitize(fresh)}.")
+                }
+                aliases.insert(name.clone(), fresh.clone())
+                p.clusters.push(NamedRec { name: fresh, body, extra, signature: sig, endpoint, source: source.clone() })
+            } else {
+                let fresh = fresh_name(p.users, name)
+                if fresh != name {
+                    p.conflicts += 1
+                    note(mut p, "User name collision: ${terminal.sanitize(name)} -> ${terminal.sanitize(fresh)}.")
+                }
+                let has_cert = doc.get(id, "client-certificate-data").is_some() ||
+                    doc.get(id, "client-certificate").is_some()
+                if has_cert { p.cert_candidates += 1 }
+                let cert: Option<CertInfo> = if opt.inspect_certs {
+                    let body_doc = parse_config(body)?
+                    inspect_cert(body_doc, root_of(body_doc)?, root)?
+                } else { .None }
+                if cert.is_some() { p.cert_verified += 1 }
+                aliases.insert(name.clone(), fresh.clone())
+                p.users.push(NamedRec { name: fresh, body, extra, signature: sig, cert, source: source.clone() })
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    aliases
+}
+
+priv fn rewrite_context(doc: yaml.Doc, id: yaml.NodeId, cluster: str, user: str, profile_only: bool = false) -> str fails { KubeError } {
+    let out = "{cluster: ${quote(cluster)}, user: ${quote(user)}"
+    let cur = doc.first_child(id)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(id, k) else { fail .InvalidConfig }
+        if key != "cluster" && key != "user" &&
+            !(profile_only && key == "namespace" && (doc.is_null(v) || (doc.as_str(v) ?? "") == "" || (doc.as_str(v) ?? "") == "default")) {
+            out.push(", ")
+            out.push(quote(key))
+            out.push(": ")
+            out.push(render(doc, v)?)
+        }
+        cur = doc.next_child(id, v)
+    }
+    out.push("}")
+    out
+}
+
+priv fn user_index(p: Plan, name: str) -> Option<u64> {
+    for i in 0..p.users.len() {
+        if p.users[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn choose_context(mut p: Plan, doc: yaml.Doc, node: yaml.NodeId, aliases_c: Map<str, str>,
+    aliases_u: Map<str, str>, opt: OrganizeOptions, now: i64) -> str fails { KubeError } {
+    let name = named(doc, node, "contexts")?
+    let .Some(id) = doc.get(node, "context") else { fail .InvalidConfig }
+    let old_cluster = field(doc, id, "cluster")?
+    let old_user = optional_field(doc, id, "user")?
+    let .Some(cluster) = aliases_c.lookup(old_cluster) else { fail .InvalidContext }
+    let user = if old_user.is_empty() { "" } else { aliases_u.get(old_user) catch { _ => fail .InvalidContext } }
+    let body = rewrite_context(doc, id, cluster, user)?
+    let extra = extras_of(doc, node, "context")?
+    let profile = signature(rewrite_context(doc, id, cluster, "", true)?, extra)?
+    // Compare context semantics, not just names, before considering rotation.
+    for i in 0..p.contexts.len() {
+        if p.contexts[i].profile == profile && p.contexts[i].user == user {
+            p.duplicate_contexts += 1
+            return p.contexts[i].name.clone()
+        }
+    }
+    let possible: Vec<u64> = []
+    let .Some(incoming_index) = user_index(p, user) else {
+        return add_context(mut p, ContextRec { name: name.clone(), cluster: cluster.clone(), user: user.clone(), body: body.clone(), extra: extra.clone(), profile: profile.clone() })
+    }
+    for i in 0..p.contexts.len() {
+        if p.contexts[i].profile != profile { continue }
+        if user_index(p, p.contexts[i].user) is .Some(old_index) {
+            let r = rotation(p.users[old_index].cert, p.users[incoming_index].cert, now)
+            if r != .Unrelated { possible.push(i) }
+        }
+    }
+    if possible.len() == 1 {
+        let i = possible[0]
+        if user_index(p, p.contexts[i].user) is .Some(old_index) {
+            let r = rotation(p.users[old_index].cert, p.users[incoming_index].cert, now)
+            if r == .IncomingNewer || r == .ExistingNewer {
+                let old_user = p.users[old_index]
+                let new_user = p.users[incoming_index]
+                let left = if old_user.name < new_user.name { old_user.name.clone() } else { new_user.name.clone() }
+                let right = if old_user.name < new_user.name { new_user.name.clone() } else { old_user.name.clone() }
+                let rotation_key = "${quote(cluster)}:${quote(left)}:${quote(right)}"
+                let first = !p.rotation_keys.contains(rotation_key)
+                if first {
+                    p.rotation_keys.push(rotation_key)
+                    p.rotations += 1
+                    note(mut p, "Likely certificate rotation: ${terminal.sanitize(p.contexts[i].name)} / ${terminal.sanitize(name)}.")
+                    if old_user.cert is .Some(a) {
+                        note(mut p, "  ${terminal.sanitize(old_user.name)} from ${terminal.sanitize(old_user.source)}; expires ${std.time.format_rfc3339(std.time.Timestamp { ns: a.end })}.")
+                    }
+                    if new_user.cert is .Some(b) {
+                        note(mut p, "  ${terminal.sanitize(new_user.name)} from ${terminal.sanitize(new_user.source)}; expires ${std.time.format_rfc3339(std.time.Timestamp { ns: b.end })}.")
+                    }
+                }
+                if opt.prefer_newer_certs {
+                    if r == .IncomingNewer {
+                        p.users[old_index].superseded = true
+                        p.contexts[i].user = user.clone()
+                        p.contexts[i].body = body.clone()
+                        p.contexts[i].extra = extra.clone()
+                    } else {
+                        p.users[incoming_index].superseded = true
+                    }
+                    if first { note(mut p, "  Selected ${terminal.sanitize(p.contexts[i].user)} by explicit newer-certificate policy.") }
+                    p.duplicate_contexts += 1
+                    return p.contexts[i].name.clone()
+                }
+                if first { note(mut p, "Both certificates retained; use --prefer-newer-certs to opt in.") }
+            } else {
+                p.conflicts += 1
+                note(mut p, "Certificate dates/serials ambiguous for ${terminal.sanitize(name)}; both kept.")
+            }
+        }
+    } else if possible.len() > 1 {
+        p.conflicts += 1
+        note(mut p, "Multiple possible credential matches for ${terminal.sanitize(name)}; all kept.")
+    }
+    add_context(mut p, ContextRec { name: name.clone(), cluster: cluster.clone(), user: user.clone(), body: body.clone(), extra: extra.clone(), profile: profile.clone() })
+}
+
+priv fn add_context(mut p: Plan, move row: ContextRec) -> str {
+    let fresh = fresh_context(p.contexts, row.name)
+    if fresh != row.name {
+        p.conflicts += 1
+        note(mut p, "Context name collision: ${terminal.sanitize(row.name)} -> ${terminal.sanitize(fresh)}.")
+    }
+    row.name = fresh.clone()
+    p.contexts.push(move row)
+    fresh
+}
+
+priv fn collect_extras(mut p: Plan, doc: yaml.Doc) fails { KubeError } {
+    let root = root_of(doc)?
+    let cur = doc.first_child(root)
+    while cur is .Some(k) {
+        let key = scalar(doc, k)?
+        let .Some(v) = doc.next_child(root, k) else { fail .InvalidConfig }
+        if !is_managed(key) {
+            let exists = for row in p.extras {
+                if row.name == key { break true }
+            } else { false }
+            if !exists { p.extras.push(Entry { name: key, value: render(doc, v)? }) }
+        }
+        cur = doc.next_child(root, v)
+    }
+}
+
+priv fn import_config(mut p: Plan, text: str, root: str, source: str, opt: OrganizeOptions, now: i64, base: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { KubeError } {
+    let doc = parse_config(text)?
+    validate_references(doc)?
+    collect_extras(mut p, doc)?
+    let c = named_import(mut p, doc, "clusters", root, source, opt)?
+    let u = named_import(mut p, doc, "users", root, source, opt)?
+    let active = current_context(doc)?
+    if section(doc, "contexts")? is .Some(seq) {
+        // Preserve the established active context's name when de-aliasing.
+        if base && !active.is_empty() {
+            let cur = doc.first_child(seq)
+            while cur is .Some(n) {
+                if named(doc, n, "contexts")? == active {
+                    p.active = choose_context(mut p, doc, n, c, u, opt, now)?
+                    break
+                }
+                cur = doc.next_child(seq, n)
+            }
+        }
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            if !(base && named(doc, n, "contexts")? == active) {
+                let _ = choose_context(mut p, doc, n, c, u, opt, now)?
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+}
+
+pub fn plan_organization(existing: str, found: Discovery, root: str, opt: OrganizeOptions, now: i64)
+    -> Plan needs { std.sys.Fs, std.sys.Process } fails { KubeError } {
+    let p = Plan {}
+    import_config(mut p, existing, root, "managed config", opt, now, true)?
+    for file in found.files {
+        if file.plugins && !opt.trust_plugins {
+            p.skipped_plugins += 1
+            note(mut p, "Skipped auth plugin config: ${terminal.sanitize(file.path)} (use --trust-plugins after review).")
+            continue
+        }
+        import_config(mut p, file.prepared, root, file.path, opt, now, false)?
+        p.accepted.push(file.path.clone())
+    }
+    p
+}
+
+priv fn referenced(p: Plan, name: str) -> bool {
+    for ctx in p.contexts { if ctx.user == name { return true } }
+    false
+}
+
+priv fn named_yaml(rows: Vec<NamedRec>, p: Plan, member: str) -> str {
+    let entries: Vec<Entry> = []
+    for row in rows {
+        if member == "user" && row.superseded && !referenced(p, row.name) { continue }
+        entries.push(Entry {
+            name: row.name.clone(),
+            value: "{name: ${quote(row.name)}, $member: ${row.body}${row.extra}}",
+        })
+    }
+    render_entries(entries)
+}
+
+pub fn plan_yaml(p: Plan) -> str fails { KubeError } {
+    let out = ""
+    for e in p.extras { out.push("${quote(e.name)}: ${e.value}\n") }
+    out.push("clusters: ${named_yaml(p.clusters, p, "cluster")}\n")
+    out.push("users: ${named_yaml(p.users, p, "user")}\n")
+    let entries: Vec<Entry> = []
+    for row in p.contexts {
+        entries.push(Entry { name: row.name.clone(),
+            value: "{name: ${quote(row.name)}, context: ${row.body}${row.extra}}" })
+    }
+    out.push("contexts: ${render_entries(entries)}\n")
+    out.push("current-context: ${quote(p.active)}\n")
+    let doc = parse_config(out)?
+    validate_references(doc)?
+    block_yaml(doc)?
+}
+
+pub fn plan_report(p: Plan, found: Discovery, root: str = "", color: bool = false) -> str {
+    let kept_users: u64 = 0
+    for user in p.users { if !user.superseded || referenced(p, user.name) { kept_users += 1 } }
+    let out = "\n"
+    if !root.is_empty() {
+        out.push(brand_stat("root", terminal.sanitize(root), color))
+    }
+    out.push(brand_stat("selected", "${found.files.len()} of ${found.files.len() + found.filtered} kubeconfigs", color))
+    out.push(brand_stat("walked", "${found.visited} files · ${found.unreadable} unreadable · ${found.skipped_dirs} cached skipped", color))
+    if found.truncated {
+        out.push(brand_stat("cap", "scan stopped; apply is refused. Narrow --root.", color))
+    }
+    out.push("\n")
+    out.push(brand_rule(color))
+    for file in found.files {
+        let include = p.accepted.contains(file.path)
+        let mark = if include { "●" } else { "○" }
+        let label = if include { "include" } else { "skip" }
+        out.push(brand_row(mark, "$label  ${terminal.sanitize(file.path)}", color))
+    }
+    for path in found.rejected {
+        out.push(brand_row("×", "[invalid/unsupported] ${terminal.sanitize(path)}", color))
+    }
+    out.push(brand_rule(color))
+    out.push(brand_stat("merged", "${p.clusters.len()} clusters · $kept_users users · ${p.contexts.len()} contexts", color))
+    out.push(brand_stat("dupes", "${p.duplicate_clusters} clusters · ${p.duplicate_users} users · ${p.duplicate_contexts} contexts", color))
+    out.push(brand_stat("certs", "Likely certificate rotations: ${p.rotations} · conflict events: ${p.conflicts}", color))
+    out.push(brand_stat("verify", "${p.cert_verified}/${p.cert_candidates} unique certificate credentials locally verified", color))
+    for line in p.notes { out.push(brand_row("·", line, color)) }
+    out
+}
+
+pub fn apply_organization(path: str, snapshot: Option<str>, plan: Plan, found: Discovery)
+    needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    if found.truncated { fail .Unsupported }
+    if found.files.is_empty() { return }
+    for file in found.files {
+        if plan.accepted.contains(file.path) && read_config(file.path)? != file.original { fail .Changed }
+    }
+    let next = plan_yaml(plan)?
+    if snapshot is .Some(old) {
+        if old == next { return }
+    }
+    let parent = std.path.parent(path) catch { _ => fail .UnsafePath }
+    std.sys.Fs.make_dir_all(parent)?
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    publish(path, snapshot, next)?
+}

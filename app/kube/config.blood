@@ -1,0 +1,220 @@
+namespace vena
+
+@derive(Copy, Eq, Show)
+pub enum KubeError {
+    InvalidYaml,
+    InvalidConfig,
+    UnsupportedYaml,
+    InvalidContext,
+    ProductionConfirmationRequired,
+    Changed,
+    UnsafePath,
+    NoHome,
+    NoContext,
+    Unsupported,
+    AuthPlugin,
+}
+
+pub const MAX_CONFIG_BYTES: u64 = 16_777_216
+
+pub fn parse_config(text: str) -> yaml.Doc fails { KubeError } {
+    let doc = yaml.Doc.parse(text, yaml.Options {
+        max_input_bytes: MAX_CONFIG_BYTES,
+        max_nodes: 200_000,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+    }) catch { _ => fail .InvalidYaml }
+    let root = root_of(doc)?
+    validate_tree(doc, root)?
+    if doc.get(root, "kind") is .Some(id) {
+        if scalar(doc, id)? != "Config" { fail .InvalidConfig }
+    }
+    if doc.get(root, "apiVersion") is .Some(id) {
+        if scalar(doc, id)? != "v1" { fail .InvalidConfig }
+    }
+    doc
+}
+
+priv fn root_of(doc: yaml.Doc) -> yaml.NodeId fails { KubeError } {
+    let .Some(root) = doc.root_id() else { fail .InvalidConfig }
+    if doc.kind(root) != .Map { fail .InvalidConfig }
+    root
+}
+
+priv fn child(doc: yaml.Doc, node: yaml.NodeId, i: u64) -> yaml.NodeId fails { KubeError } {
+    let .Some(id) = doc.at(node, i) else { fail .InvalidConfig }
+    id
+}
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId) -> str fails { KubeError } {
+    if doc.kind(id) != .Scalar || doc.is_null(id) { fail .InvalidConfig }
+    let .Some(s) = doc.as_str(id) else { fail .InvalidConfig }
+    s
+}
+
+priv fn field(doc: yaml.Doc, id: yaml.NodeId, key: str) -> str fails { KubeError } {
+    let .Some(n) = doc.get(id, key) else { fail .InvalidConfig }
+    scalar(doc, n)?
+}
+
+priv fn optional_field(doc: yaml.Doc, id: yaml.NodeId, key: str) -> str fails { KubeError } {
+    if doc.get(id, key) is .Some(n) {
+        if doc.is_null(n) { return "" }
+        return scalar(doc, n)?
+    }
+    ""
+}
+
+// Refuse constructs whose meaning can change across two independent documents.
+priv fn validate_tree(doc: yaml.Doc, id: yaml.NodeId) fails { KubeError } {
+    if doc.kind(id) == .Alias || doc.tag(id).is_some() || doc.anchor(id).is_some() {
+        fail .UnsupportedYaml
+    }
+    if doc.kind(id) == .Map {
+        let keys: Vec<str> = []
+        let cur = doc.first_child(id)
+        while cur is .Some(key) {
+            let name = scalar(doc, key)?
+            if name == "<<" || keys.contains(name) { fail .UnsupportedYaml }
+            keys.push(move name)
+            validate_tree(doc, key)?
+            let .Some(value) = doc.next_child(id, key) else { fail .InvalidConfig }
+            validate_tree(doc, value)?
+            cur = doc.next_child(id, value)
+        }
+    } else if doc.kind(id) == .Seq {
+        let cur = doc.first_child(id)
+        while cur is .Some(n) {
+            validate_tree(doc, n)?
+            cur = doc.next_child(id, n)
+        }
+    }
+}
+
+priv fn section(doc: yaml.Doc, key: str) -> Option<yaml.NodeId> fails { KubeError } {
+    let root = root_of(doc)?
+    if doc.get(root, key) is .Some(n) {
+        if doc.is_null(n) { return .None }
+        if doc.kind(n) != .Seq { fail .InvalidConfig }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn payload_key(key: str) -> str {
+    match key {
+        "clusters" => "cluster",
+        "users" => "user",
+        _ => "context",
+    }
+}
+
+priv fn named(doc: yaml.Doc, node: yaml.NodeId, key: str) -> str fails { KubeError } {
+    if doc.kind(node) != .Map { fail .InvalidConfig }
+    let name = field(doc, node, "name")?
+    if name.is_empty() || terminal.has_term_hazard(name) { fail .InvalidConfig }
+    let .Some(body) = doc.get(node, payload_key(key)) else { fail .InvalidConfig }
+    if doc.kind(body) != .Map { fail .InvalidConfig }
+    name
+}
+
+pub fn current_context(doc: yaml.Doc) -> str fails { KubeError } {
+    optional_field(doc, root_of(doc)?, "current-context")?
+}
+
+pub struct ContextRow {
+    pub name: str,
+    pub cluster: str,
+    pub user: str,
+    pub namespace_name: str,
+    pub cert_end: Option<i64> = .None,
+}
+
+pub fn contexts(doc: yaml.Doc) -> Vec<ContextRow> fails { KubeError } {
+    let rows: Vec<ContextRow> = []
+    if section(doc, "contexts")? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let name = named(doc, n, "contexts")?
+            let .Some(ctx) = doc.get(n, "context") else { fail .InvalidConfig }
+            for row in rows {
+                if row.name == name { fail .InvalidConfig }
+            }
+            let ns = optional_field(doc, ctx, "namespace")?
+            rows.push(ContextRow {
+                name: name,
+                cluster: optional_field(doc, ctx, "cluster")?,
+                user: optional_field(doc, ctx, "user")?,
+                namespace_name: ns,
+            })
+            cur = doc.next_child(seq, n)
+        }
+    }
+    rows
+}
+
+priv fn contains_name(doc: yaml.Doc, key: str, name: str) -> bool fails { KubeError } {
+    if section(doc, key)? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            if named(doc, n, key)? == name { return true }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    false
+}
+
+pub fn validate_references(doc: yaml.Doc) fails { KubeError } {
+    // Validate every named entry, including ones not yet referenced.
+    for key in ["clusters", "users"] {
+        let rows: Vec<Entry> = []
+        append_section(mut rows, doc, key)?
+    }
+    let active = current_context(doc)?
+    let found = active.is_empty()
+    for row in contexts(doc)? {
+        if row.name == active { found = true }
+        if row.cluster.is_empty() || !contains_name(doc, "clusters", row.cluster)? {
+            fail .InvalidContext
+        }
+        if !row.user.is_empty() && !contains_name(doc, "users", row.user)? {
+            fail .InvalidContext
+        }
+    }
+    if !found { fail .InvalidContext }
+}
+
+pub fn uses_auth_plugin(doc: yaml.Doc) -> bool fails { KubeError } {
+    if section(doc, "users")? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            let body = doc.get(n, "user") ?? n
+            if doc.get(body, "exec").is_some() || doc.get(body, "auth-provider").is_some() {
+                return true
+            }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    false
+}
+
+priv fn production_token(token: str) -> bool {
+    token == "prod" || token == "production" || token == "prd" || token == "live"
+}
+
+pub fn is_production(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("prod") { return true }
+    let token = ""
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            let one: [u8; 1] = [c]
+            token.push(std.text.from_utf8_slice(one) ?? "")
+        } else {
+            if production_token(token) { return true }
+            token = ""
+        }
+    }
+    production_token(token)
+}
