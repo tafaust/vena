@@ -4,7 +4,7 @@
 <img alt="Vena" src="assets/vena-logo.png" width="420">
 //--> 
 
-<video src="https://github.com/user-attachments/assets/46dcc0a3-be99-4e0b-a72d-9becb72a71f6" width="800" autoplay muted playsinline></video>
+https://github.com/user-attachments/assets/46dcc0a3-be99-4e0b-a72d-9becb72a71f6
 
 **Kubernetes kubeconfig manager.**<br>
 Find every kubeconfig, merge without deleting sources, switch context from a TUI or your voice.
@@ -77,7 +77,7 @@ vena tui --namespace monitoring
 
 <div align="center">
 
-<video src="https://github.com/user-attachments/assets/64297cd3-ed9d-4f96-9293-99de80802122" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/64297cd3-ed9d-4f96-9293-99de80802122
 
 | Key | Action |
 |---|---|
@@ -104,7 +104,7 @@ vena scan --root "$HOME/Downloads"
 
 <div align="center">
 
-<video src="https://github.com/user-attachments/assets/05e01e35-f65d-438c-803c-ccf63d1c4b72" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/05e01e35-f65d-438c-803c-ccf63d1c4b72
 
 That includes `~/.kube/configs`, extensionless names such as `cluster_config`, and nested folders. Hidden directories are included. Symlinks are skipped. The managed config and `config.bak` are skipped. `~/.kube` is walked first. Common caches and macOS `~/Library` are skipped unless you pass `--all`. On a terminal, scan prints live progress. A stale `current-context` does not hide the file.
 
@@ -123,9 +123,9 @@ vena organize --trust-plugins --apply
 
 <div align="center">
 
-<video src="https://github.com/user-attachments/assets/e991c268-0f0f-45f5-ae18-23319a022a33" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/e991c268-0f0f-45f5-ae18-23319a022a33
 
-<video src="https://github.com/user-attachments/assets/db40e52e-57fd-4623-8209-1511b016672a" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/db40e52e-57fd-4623-8209-1511b016672a
 
 Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as `~2`, `~3`, …. Auth plugins stay out until `--trust-plugins`. Certificate checks use `/usr/bin/openssl`. Private keys go in on stdin. A newer certificate wins only when identity and dates agree, and only with `--prefer-newer-certs`.
 
@@ -143,7 +143,7 @@ vena merge ~/Downloads/staging.yaml
 
 <div align="center">
 
-<video src="https://github.com/user-attachments/assets/6a0c4baf-81f5-41a4-afef-254ec9d868bd" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/6a0c4baf-81f5-41a4-afef-254ec9d868bd
 
 </div>
 
@@ -157,7 +157,7 @@ vena verify
 
 <div align="center">
 
-<video src="https://github.com/user-attachments/assets/e5a557cf-dbf8-4b57-8dbe-bcc32db0e81a" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/e5a557cf-dbf8-4b57-8dbe-bcc32db0e81a
 
 </div>
 
@@ -175,7 +175,7 @@ vena asr --text "switch to staging" --preview
 
 <div align="center">
 
-<video src="https://github.com/user-attachments/assets/1aabf8c0-17ee-4022-8cd3-dfcb7ff263e3" width="800" controls muted playsinline></video>
+https://github.com/user-attachments/assets/1aabf8c0-17ee-4022-8cd3-dfcb7ff263e3
 
 </div>
 
