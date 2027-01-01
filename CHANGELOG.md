@@ -24,3 +24,4 @@
 - Relative import paths stay inside the source directory. The Blood installer is SHA-256 pinned. Speech uses `~/.local/bin/vena-asr` unless an absolute helper path is given.
 - GitHub Pages site with a landing page, command docs, ASCII background, and a sponsor hint.
 - Add `./uninstall.sh` to remove the installed binary, speech helper, and local models without touching kubeconfig.
+- Embed README demos as animated WebP so GitHub can render them.

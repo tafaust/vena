@@ -1,6 +1,8 @@
 <div align="center">
 
-<video src="assets/vena-banner.mp4" width="800" autoplay muted playsinline></video>
+<img alt="Vena" src="assets/vena-logo.png" width="420">
+
+<a href="assets/vena-banner.mp4"><img alt="Vena banner" src="assets/vena-banner.webp" width="800"></a>
 
 **Kubernetes kubeconfig manager.**<br>
 Find every kubeconfig, merge without deleting sources, switch context from a TUI or your voice.
@@ -73,7 +75,7 @@ vena tui --namespace monitoring
 
 <div align="center">
 
-<video src="assets/vena-tui.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-tui.mp4"><img alt="vena TUI demo" src="assets/vena-tui.webp" width="800"></a>
 
 | Key | Action |
 |---|---|
@@ -100,7 +102,7 @@ vena scan --root "$HOME/Downloads"
 
 <div align="center">
 
-<video src="assets/vena-scan.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-scan.mp4"><img alt="vena scan demo" src="assets/vena-scan.webp" width="800"></a>
 
 That includes `~/.kube/configs`, extensionless names such as `cluster_config`, and nested folders. Hidden directories are included. Symlinks are skipped. The managed config and `config.bak` are skipped. `~/.kube` is walked first. Common caches and macOS `~/Library` are skipped unless you pass `--all`. On a terminal, scan prints live progress. A stale `current-context` does not hide the file.
 
@@ -119,9 +121,9 @@ vena organize --trust-plugins --apply
 
 <div align="center">
 
-<video src="assets/vena-organize.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-organize.mp4"><img alt="vena organize demo" src="assets/vena-organize.webp" width="800"></a>
 
-<video src="assets/vena-apply.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-apply.mp4"><img alt="vena organize --apply demo" src="assets/vena-apply.webp" width="800"></a>
 
 Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as `~2`, `~3`, …. Auth plugins stay out until `--trust-plugins`. Certificate checks use `/usr/bin/openssl`. Private keys go in on stdin. A newer certificate wins only when identity and dates agree, and only with `--prefer-newer-certs`.
 
@@ -139,7 +141,7 @@ vena merge ~/Downloads/staging.yaml
 
 <div align="center">
 
-<video src="assets/vena-merge.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-merge.mp4"><img alt="vena merge demo" src="assets/vena-merge.webp" width="800"></a>
 
 </div>
 
@@ -153,7 +155,7 @@ vena verify
 
 <div align="center">
 
-<video src="assets/vena-verify.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-verify.mp4"><img alt="vena verify demo" src="assets/vena-verify.webp" width="800"></a>
 
 </div>
 
@@ -171,7 +173,7 @@ vena asr --text "switch to staging" --preview
 
 <div align="center">
 
-<video src="assets/vena-asr.mp4" width="800" controls muted playsinline></video>
+<a href="assets/vena-asr.mp4"><img alt="vena asr demo" src="assets/vena-asr.webp" width="800"></a>
 
 </div>
 

@@ -14,14 +14,17 @@ drop keeps the connection to Blood.
 Assets:
 
 - `vena-logo.png` — primary still mark
-- `vena-banner.mp4` — README banner
-- `vena-tui.mp4` — picker demo
-- `vena-scan.mp4` — read-only discovery
-- `vena-organize.mp4` — consolidation preview
-- `vena-apply.mp4` — `organize --apply`
-- `vena-merge.mp4` — import one file
-- `vena-verify.mp4` — credential verification
-- `vena-asr.mp4` — speech control loop
+- `vena-banner.webp` / `vena-banner.mp4` — README banner
+- `vena-tui.webp` / `vena-tui.mp4` — picker demo
+- `vena-scan.webp` / `vena-scan.mp4` — read-only discovery
+- `vena-organize.webp` / `vena-organize.mp4` — consolidation preview
+- `vena-apply.webp` / `vena-apply.mp4` — `organize --apply`
+- `vena-merge.webp` / `vena-merge.mp4` — import one file
+- `vena-verify.webp` / `vena-verify.mp4` — credential verification
+- `vena-asr.webp` / `vena-asr.mp4` — speech control loop
+
+GitHub READMEs strip repository `<video>` tags, so the README embeds the
+animated WebP files. The MP4s stay as the original recordings.
 
 The GitHub Pages site lives in `docs/`.
 
