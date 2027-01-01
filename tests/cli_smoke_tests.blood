@@ -1,0 +1,448 @@
+namespace vena
+
+priv const SMOKE_ONE: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: https://example.invalid}
+users:
+- name: u
+  user: {token: old}
+contexts:
+- name: dev
+  context: {cluster: c, user: u}
+- name: PROD
+  context: {cluster: c, user: u}
+current-context: dev
+"""
+
+priv const SMOKE_TWO: str = """
+users:
+- name: u
+  user: {token: new}
+"""
+
+priv const ASR_BASE: str = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: https://example.invalid}
+users: []
+contexts:
+- name: dev
+  context: {cluster: c}
+- name: development
+  context: {cluster: c}
+- name: prod-eu
+  context: {cluster: c}
+- name: staging-east
+  context: {cluster: c}
+current-context: dev
+"""
+
+priv struct CliRun {
+    code: u8,
+    stdout: str,
+    stderr: str,
+}
+
+priv struct CliPty {
+    ok: bool,
+    output: str,
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216)?.to_str()?
+}
+
+priv fn file_mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode & 511u16
+}
+
+priv fn write_kube(path: str, server: str, token: str, context: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: $server}
+users:
+- name: u
+  user: {token: $token}
+contexts:
+- name: $context
+  context: {cluster: c, user: u}
+current-context: $context
+""")?
+}
+
+priv fn cli_bin() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let stamp = std.path.join(std.sys.temp_dir(), "vena-cli-smoke.lock")
+    std.sys.Fs.with_lock(stamp, .Exclusive, || {
+        if !std.sys.Fs.exists("vena")? {
+            let cmd = std.sys.command("blood")
+            cmd.args = ["build", "-o", "vena"]
+            cmd.timeout_ns = 180_000_000_000
+            let _ = std.sys.Process.run(cmd)?
+        }
+        std.path.resolve("vena")?
+    })?
+}
+
+priv fn home_env(home: str) -> Vec<str> needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "HOME=$home",
+        "PATH=$path",
+        "TERM=xterm-256color",
+        "COLORTERM=truecolor",
+        "LANG=C",
+    ]
+}
+
+priv fn run_vena(bin: str, home: str, args: Vec<str>) -> CliRun needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    cmd.env = .Some(home_env(home))
+    cmd.timeout_ns = 30_000_000_000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code,
+                _ => 1u8,
+            }
+            return CliRun { code, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+        },
+        e => fail e,
+    }
+    CliRun { code: 0u8, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+}
+
+priv fn drain_pty(mut p: pty.Pty, mut buf: std.bytes.Bytes, wait_ms: i64) -> () needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let steps = std.num.max(1i64, wait_ms / 50i64)
+    for _ in 0..steps.to_u64() {
+        let _ = p.read_within(mut buf, std.time.millis(50)) catch {
+            e => {
+                if e.kind != .TimedOut { fail e }
+                0u64
+            },
+        }
+    }
+}
+
+priv fn pty_text(buf: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn interactive(bin: str, home: str, args: [str], keys: Vec<[u8]>, reply_da: bool) -> CliPty needs {
+    pty.PtySys, std.os.Libc
+} fails { std.sys.IoError } {
+    let opts = pty.SpawnOptions {
+        cwd: "",
+        env: .Overlay { set: [("HOME", home.clone()), ("TERM", "xterm-256color"), ("COLORTERM", "truecolor")], unset: ["KUBECONFIG", "NO_COLOR"] },
+        size: pty.WinSize.new(24u16, 80u16),
+        raw_win_args: .None,
+    }
+    let p = pty.Pty.spawn(bin, args, opts)?
+    errdefer { let _ = pty.Pty.kill_and_close(move p) }
+    let buf = std.bytes.Bytes.new()
+    drain_pty(mut p, mut buf, 700)?
+    if reply_da {
+        // Answer a DA1 probe so the runtime can settle if it asked.
+        p.write_all([27u8, 91u8, 63u8, 49u8, 59u8, 50u8, 99u8])?
+        drain_pty(mut p, mut buf, 200)?
+    }
+    for key in keys {
+        p.write_all(key)?
+        drain_pty(mut p, mut buf, 350)?
+    }
+    drain_pty(mut p, mut buf, 700)?
+    let status = if p.try_wait() is .Some(done) {
+        let _ = pty.Pty.close(move p)
+        done
+    } else {
+        pty.Pty.kill_and_close(move p)
+    }
+    CliPty { ok: status.is_success(), output: pty_text(buf) }
+}
+
+priv fn run_openssl(cwd: str, args: Vec<str>) -> () needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(["LC_ALL=C", "PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 30_000_000_000
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn pem_b64(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65_536)?
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+priv fn cert_config(auth: str, ca: str) -> str {
+    """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://example.invalid
+    $ca
+users:
+- name: u
+  user:
+    $auth
+contexts:
+- name: dev
+  context: {cluster: c, user: u}
+current-context: dev
+"""
+}
+
+@timeout(ms: 60000)
+test "cli smoke merge writes backup and 0600 modes" {
+    provide { std.sys.Host, std.os.Libc } {
+    let tmp = std.test.TempDir.with_prefix("vena-smoke")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let one = tmp.join("one.yaml")?
+    let two = tmp.join("two.yaml")?
+    std.sys.write_text(one, SMOKE_ONE)?
+    std.sys.write_text(two, SMOKE_TWO)?
+    let bin = cli_bin()?
+    let first = run_vena(bin, home, ["merge", one.clone()])?
+    assert first.code == 0u8
+    let cfg = tmp.join(".kube/config")?
+    assert file_mode(cfg)? == 384u16
+    let old = file_text(cfg)?
+    let second = run_vena(bin, home, ["merge", two.clone()])?
+    assert second.code == 0u8
+    let bak = tmp.join(".kube/config.bak")?
+    assert file_mode(bak)? == 384u16
+    assert file_text(bak)? == old
+    let merged = file_text(cfg)?
+    assert merged.contains("old")
+    assert merged.contains("new")
+    assert merged.contains("u~2")
+    }
+}
+
+@timeout(ms: 60000)
+test "cli smoke TUI cancels production, searches, and confirms a switch" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let tmp = std.test.TempDir.with_prefix("vena-tui")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let one = tmp.join("one.yaml")?
+    std.sys.write_text(one, SMOKE_ONE)?
+    let bin = cli_bin()?
+    assert run_vena(bin, home, ["merge", one.clone()])?.code == 0u8
+    let cfg = tmp.join(".kube/config")?
+    let before = file_text(cfg)?
+    let cancel = interactive(bin, home, [], [[27u8, 91u8, 66u8], [13u8], [27u8], [113u8]], true)?
+    assert cancel.ok
+    assert file_text(cfg)? == before
+    assert cancel.output.contains("PRODUCTION")
+    assert cancel.output.contains("220;31;58") || cancel.output.contains("220:31:58")
+    let search = interactive(bin, home, [], [[47u8], [80u8], [82u8], [79u8], [68u8], [27u8], [113u8]], true)?
+    assert search.ok
+    assert file_text(cfg)? == before
+    assert search.output.contains("Search:")
+    let confirm = interactive(bin, home, ["tui", "--namespace", "ops"], [[47u8], [80u8], [82u8], [79u8], [68u8], [13u8], [121u8]], true)?
+    assert confirm.ok
+    assert confirm.output.contains("PRODUCTION")
+    assert confirm.output.contains("Switched to PROD")
+    let after = file_text(cfg)?
+    assert after.contains("ops")
+    assert after != before
+    assert file_mode(cfg)? == 384u16
+    }
+}
+
+@timeout(ms: 120000)
+test "cli smoke organize rotates embedded certificates only when asked" {
+    provide { std.sys.Host, std.os.Libc } {
+    let tmp = std.test.TempDir.with_prefix("vena-certs")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let root = tmp.join("nested")?
+    std.sys.Fs.make_dir_all(root)?
+    run_openssl(root, ["req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365", "-subj", "/CN=demo-ca", "-keyout", "ca.key", "-out", "ca.crt"])?
+    run_openssl(root, ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=demo/O=developers", "-keyout", "old.key", "-out", "old.csr"])?
+    run_openssl(root, ["x509", "-req", "-in", "old.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-set_serial", "1", "-days", "2", "-out", "old.crt"])?
+    // Rotation requires a strictly later notBefore; OpenSSL timestamps have 1s resolution.
+    let issued = std.time.wall_ns() / 1_000_000_000
+    while std.time.wall_ns() / 1_000_000_000 == issued { }
+    run_openssl(root, ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=demo/O=developers", "-keyout", "new.key", "-out", "new.csr"])?
+    run_openssl(root, ["x509", "-req", "-in", "new.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-set_serial", "2", "-days", "30", "-out", "new.crt"])?
+    let old_b64 = pem_b64(std.path.join(root, "old.crt"))?
+    let new_b64 = pem_b64(std.path.join(root, "new.crt"))?
+    let old_key = pem_b64(std.path.join(root, "old.key"))?
+    let new_key = pem_b64(std.path.join(root, "new.key"))?
+    let ca_b64 = pem_b64(std.path.join(root, "ca.crt"))?
+    let old_path = std.path.join(root, "01-old.yaml")
+    let new_path = std.path.join(root, "02-new")
+    std.sys.write_text(old_path, cert_config("client-certificate-data: $old_b64\n    client-key-data: $old_key", "certificate-authority-data: $ca_b64"))?
+    std.sys.write_text(new_path, cert_config("client-certificate: new.crt\n    client-key: new.key", "certificate-authority: ca.crt"))?
+    let old_src = file_text(old_path)?
+    let new_src = file_text(new_path)?
+    let bin = cli_bin()?
+    let preview = run_vena(bin, home, ["organize", "--embed-certs"])?
+    assert preview.code == 0u8
+    assert preview.stdout.contains("Likely certificate rotations: 1")
+    assert preview.stdout.contains("2 contexts")
+    assert !preview.stdout.contains(new_key)
+    assert !preview.stdout.contains(old_key)
+    let cfg = tmp.join(".kube/config")?
+    assert !std.sys.Fs.exists(cfg)?
+    let conservative = run_vena(bin, home, ["organize", "--embed-certs", "--apply"])?
+    assert conservative.code == 0u8
+    assert conservative.stdout.contains("2 contexts")
+    let pre = file_text(cfg)?
+    assert pre.contains(old_b64) && pre.contains(new_b64)
+    let rotated = run_vena(bin, home, ["organize", "--embed-certs", "--prefer-newer-certs", "--apply"])?
+    assert rotated.code == 0u8
+    assert rotated.stdout.contains("Likely certificate rotation:")
+    assert rotated.stdout.contains("1 contexts")
+    let merged = file_text(cfg)?
+    assert merged.contains(new_b64) && merged.contains(new_key)
+    assert !merged.contains(old_b64) && !merged.contains(old_key)
+    assert file_mode(cfg)? == 384u16
+    assert file_text(tmp.join(".kube/config.bak")?)? == pre
+    assert file_text(old_path)? == old_src
+    assert file_text(new_path)? == new_src
+    assert run_vena(bin, home, ["organize", "--embed-certs", "--prefer-newer-certs", "--apply"])?.code == 0u8
+    assert file_text(cfg)? == merged
+    }
+}
+
+@timeout(ms: 60000)
+test "cli smoke ASR preview, refusal, and production confirmation" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let tmp = std.test.TempDir.with_prefix("vena-asr")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    std.sys.Fs.make_dir_all(tmp.join(".kube")?)?
+    let cfg = tmp.join(".kube/config")?
+    std.sys.write_text(cfg, ASR_BASE)?
+    let bin = cli_bin()?
+    let preview = run_vena(bin, home, ["asr", "--text", "Switch to development.", "--preview"])?
+    assert preview.code == 0u8
+    assert preview.stdout.contains("development")
+    assert file_text(cfg)? == ASR_BASE
+    let spoken_scan = run_vena(bin, home, ["asr", "--text", "scan"])?
+    assert spoken_scan.code == 0u8
+    assert spoken_scan.stdout.contains("Read-only scan")
+    assert file_text(cfg)? == ASR_BASE
+    let heard_cube = run_vena(bin, home, ["asr", "--text", "Skin cube."])?
+    assert heard_cube.code == 0u8
+    assert heard_cube.stdout.contains("Read-only scan")
+    assert file_text(cfg)? == ASR_BASE
+    let spoken_help = run_vena(bin, home, ["asr", "--text", "help"])?
+    assert spoken_help.code == 0u8
+    assert spoken_help.stdout.contains("scan downloads")
+    assert run_vena(bin, home, ["asr", "--text", "apply"])?.code == 2u8
+    assert file_text(cfg)? == ASR_BASE
+    assert run_vena(bin, home, ["asr", "--text", "dev; rm -rf /", "--yes"])?.code == 2u8
+    assert run_vena(bin, home, ["asr", "--text", "staging est", "--yes"])?.code == 2u8
+    assert run_vena(bin, home, ["asr", "--text", "prod eu", "--yes"])?.code == 2u8
+    assert file_text(cfg)? == ASR_BASE
+    assert !std.sys.Fs.exists(tmp.join(".kube/config.bak")?)?
+    let switched = run_vena(bin, home, ["asr", "--text", "development", "--yes"])?
+    assert switched.code == 0u8
+    assert switched.stdout.contains("Switched to development")
+    assert file_text(tmp.join(".kube/config.bak")?)? == ASR_BASE
+    let current = file_text(cfg)?
+    assert current != ASR_BASE
+    let refused = interactive(bin, home, ["asr", "--text", "prod eu", "--yes"], [[121u8, 10u8]], false)?
+    assert refused.ok
+    assert refused.output.contains("PRODUCTION")
+    assert file_text(cfg)? == current
+    let accepted = interactive(bin, home, ["asr", "--text", "prod eu", "--yes"], [[83u8, 87u8, 73u8, 84u8, 67u8, 72u8, 10u8]], false)?
+    assert accepted.ok
+    assert file_text(cfg)? != current
+    assert file_text(cfg)?.contains("prod-eu")
+    }
+}
+
+@timeout(ms: 60000)
+test "cli smoke scan, organize, merge lock, and hostile YAML" {
+    provide { std.sys.Host, std.os.Libc } {
+    let tmp = std.test.TempDir.with_prefix("vena-reg")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let nested = tmp.join("nested")?
+    std.sys.Fs.make_dir_all(nested)?
+    let first = std.path.join(nested, "one")
+    let second = std.path.join(nested, "two.yaml")
+    let plugin = std.path.join(nested, "plugin.yaml")
+    let evil = std.path.join(nested, "evil.yaml")
+    write_kube(first, "https://a.example.invalid", "secret-one", "dev")?
+    write_kube(second, "https://b.example.invalid", "secret-two", "dev")?
+    std.sys.write_text(plugin, """
+apiVersion: v1
+kind: Config
+clusters:
+- name: e
+  cluster: {server: https://exec.example.invalid}
+users:
+- name: e
+  user: {exec: {command: /bin/false, apiVersion: client.authentication.k8s.io/v1}}
+contexts:
+- name: exec-ctx
+  context: {cluster: e, user: e}
+""")?
+    std.sys.write_text(evil, "users: &a []\nextra: *a\n")?
+    let first_src = file_text(first)?
+    let second_src = file_text(second)?
+    let plugin_src = file_text(plugin)?
+    let evil_src = file_text(evil)?
+    let bin = cli_bin()?
+    let scan = run_vena(bin, home, ["scan", "--root", home.clone()])?
+    assert scan.code == 0u8
+    assert scan.stdout.contains("Read-only scan")
+    assert scan.stdout.contains("[auth-plugin]")
+    assert !scan.stdout.contains("secret-one")
+    let cfg = tmp.join(".kube/config")?
+    assert !std.sys.Fs.exists(cfg)?
+    let preview = run_vena(bin, home, ["organize"])?
+    assert preview.code == 0u8
+    assert preview.stdout.contains("Preview only")
+    assert preview.stdout.contains("Skipped auth plugin")
+    assert preview.stdout.contains(std.path.resolve(home)?)
+    assert !std.sys.Fs.exists(cfg)?
+    assert run_vena(bin, home, ["organize", "--root", home.clone(), "--apply"])?.code == 0u8
+    let text = file_text(cfg)?
+    assert text.contains("dev") && text.contains("dev~2")
+    assert file_mode(cfg)? == 384u16
+    assert file_text(first)? == first_src
+    assert file_text(second)? == second_src
+    assert file_text(plugin)? == plugin_src
+    assert file_text(evil)? == evil_src
+    let again = file_text(cfg)?
+    assert run_vena(bin, home, ["organize", "--root", home.clone(), "--apply"])?.code == 0u8
+    assert file_text(cfg)? == again
+    let missing = run_vena(bin, home, ["asr", "--audio", tmp.join("missing.wav")?, "--helper", tmp.join("no-such-asr")?, "--preview"])?
+    assert missing.code == 2u8
+    assert file_text(cfg)? == again
+    let snapshot = file_text(cfg)?
+    std.sys.write_text(cfg, snapshot.replace("current-context:", "current-context: "))?
+    assert run_vena(bin, home, ["merge", first.clone()])?.code == 0u8
+    let merged = file_text(cfg)?
+    assert merged.contains("secret-one") || merged.contains("dev")
+    let plugin_merge = run_vena(bin, home, ["merge", plugin.clone()])?
+    assert plugin_merge.code != 0u8
+    assert file_text(cfg)? == merged
+    let malicious = run_vena(bin, home, ["merge", evil.clone()])?
+    assert malicious.code != 0u8
+    assert !("${malicious.stdout}${malicious.stderr}".contains("secret-one"))
+    let before = file_text(cfg)?
+    assert run_vena(bin, home, ["asr", "--text", "dev; rm -rf /", "--yes"])?.code == 2u8
+    assert file_text(cfg)? == before
+    }
+}
