@@ -14,7 +14,8 @@ drop keeps the connection to Blood.
 Assets:
 
 - `vena-logo.png` — primary still mark
-- `vena-banner.mp4` — README banner
+- `vena-banner.gif` — README banner
+- `vena-banner.mp4` — banner source
 - `vena-tui.mp4` — picker demo
 - `vena-scan.mp4` — read-only discovery
 - `vena-organize.mp4` — consolidation preview
@@ -25,7 +26,8 @@ Assets:
 
 GitHub READMEs strip repository `<video src="assets/*.mp4">` tags. A raw
 `<video>` tag pointing at a user-attachment URL also fails for signed-in
-visitors. The README puts each GitHub user-attachment URL on its own line so
+visitors. The README banner is an animated GIF so it plays inline. The
+command demos stay on their own lines as GitHub user-attachment URLs so
 GitHub renders a signed player.
 
 The GitHub Pages site lives in `docs/`.

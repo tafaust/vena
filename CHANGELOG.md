@@ -27,3 +27,4 @@
 - Embed README demos as animated WebP so GitHub can render them.
 - Embed README demos as GitHub-hosted MP4 so the videos play inline.
 - Put README demo URLs on their own lines so signed-in GitHub visitors can play them.
+- Show the README banner as an animated GIF.
