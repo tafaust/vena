@@ -168,6 +168,26 @@ priv fn interactive(bin: str, home: str, args: [str], keys: Vec<[u8]>, reply_da:
     CliPty { ok: status.is_success(), output: pty_text(buf) }
 }
 
+priv fn run_sh(home: str, script: str, args: Vec<str>) -> CliRun needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    let argv: Vec<str> = [script.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    cmd.args = argv
+    cmd.env = .Some(home_env(home))
+    cmd.timeout_ns = 30_000_000_000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code,
+                _ => 1u8,
+            }
+            return CliRun { code, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+        },
+        e => fail e,
+    }
+    CliRun { code: 0u8, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+}
+
 priv fn run_openssl(cwd: str, args: Vec<str>) -> () needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cmd = std.sys.command("/usr/bin/openssl")
     cmd.args = args.clone()
@@ -444,5 +464,40 @@ contexts:
     let before = file_text(cfg)?
     assert run_vena(bin, home, ["asr", "--text", "dev; rm -rf /", "--yes"])?.code == 2u8
     assert file_text(cfg)? == before
+    }
+}
+
+@timeout(ms: 60000)
+test "cli smoke uninstall removes binaries and models, not kubeconfig" {
+    provide { std.sys.Host, std.os.Libc } {
+    let tmp = std.test.TempDir.with_prefix("vena-uninstall")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let prefix = tmp.join("prefix")?
+    let bindir = tmp.join("prefix/bin")?
+    std.sys.Fs.make_dir_all(bindir)?
+    std.sys.Fs.make_dir_all(tmp.join(".local/bin")?)?
+    std.sys.Fs.make_dir_all(tmp.join(".local/share/vena/models/en")?)?
+    std.sys.Fs.make_dir_all(tmp.join(".kube")?)?
+    let vena = tmp.join("prefix/bin/vena")?
+    let asr = tmp.join(".local/bin/vena-asr")?
+    let model = tmp.join(".local/share/vena/models/en/model.tzf")?
+    let cfg = tmp.join(".kube/config")?
+    std.sys.write_text(vena, "fake-vena")?
+    std.sys.write_text(asr, "fake-asr")?
+    std.sys.write_text(model, "fake-model")?
+    std.sys.write_text(cfg, SMOKE_ONE)?
+    let script = std.path.resolve("uninstall.sh")?
+    let result = run_sh(home, script, ["--prefix", prefix.clone()])?
+    assert result.code == 0u8
+    assert result.stdout.contains("Uninstalled Vena")
+    assert !std.sys.Fs.exists(vena)?
+    assert !std.sys.Fs.exists(asr)?
+    assert !std.sys.Fs.exists(tmp.join(".local/share/vena")?)?
+    assert file_text(cfg)? == SMOKE_ONE
+    let again = run_sh(home, script, ["--prefix", prefix.clone()])?
+    assert again.code == 0u8
+    assert again.stdout.contains("not installed")
+    assert file_text(cfg)? == SMOKE_ONE
     }
 }
