@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vena · Kubernetes kubeconfig manager</title>
+  <meta name="description" content="Find every kubeconfig, merge without deleting sources, and switch context from a TUI or your voice. Free and open source.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="./favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="./favicon.png">
+  <link rel="stylesheet" href="./site.css">
+</head>
+<body class="home">
+  <canvas id="ascii" aria-hidden="true"></canvas>
+  <div class="veil" aria-hidden="true"></div>
+  <div class="shell">
+    <header class="top">
+      <a class="logo-dock" href="./" aria-label="Vena home"></a>
+      <nav class="nav" aria-label="Main">
+        <a class="hide-sm" href="#flow">How it works</a>
+        <a href="./docs/">Docs</a>
+        <a class="hide-sm" href="https://github.com/tafaust/vena">GitHub</a>
+        <a class="btn blood" href="#sponsor">Sponsor</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <a class="hero-brand" href="./" aria-label="Vena home">
+          <span class="hero-logo-space" aria-hidden="true"></span>
+          <img id="brand-logo" src="./vena-logo.png" width="832" height="321" alt="Vena">
+        </a>
+        <p class="kicker">written in blood · built for kubernetes</p>
+        <h1>Kubernetes has a<br><em>circulatory system now.</em></h1>
+        <p class="lead">Find every kubeconfig, merge without deleting sources, and switch context from a TUI or your voice. Originals stay where they are. Production names always need a second confirmation.</p>
+        <div class="actions">
+          <a class="btn solid" href="./docs/#install">Install Vena</a>
+          <a class="btn line" href="./docs/">Read the docs</a>
+        </div>
+        <div class="install">
+          <header>
+            <span>install</span>
+            <button class="copy" type="button" data-copy="git clone https://github.com/tafaust/vena.git
+cd vena
+./install.sh">copy</button>
+          </header>
+          <pre>git clone https://github.com/tafaust/vena.git
+cd vena
+./install.sh</pre>
+        </div>
+      </section>
+
+      <section class="stage" aria-label="Picker preview">
+        <div class="panel">
+          <div class="panel-head"><span>vena tui</span><span>4 contexts · ~/.kube/config</span></div>
+          <div class="rows">
+            <div class="row head"><span>context</span><span>cluster</span><span>namespace</span><span>cert</span></div>
+            <div class="row on"><span>▸ staging</span><span>kube-staging</span><span>default</span><span>214d</span></div>
+            <div class="row"><span>  dev</span><span>kube-dev</span><span>monitoring</span><span>41d</span></div>
+            <div class="row"><span>  lab</span><span>kube-lab</span><span>default</span><span>88d</span></div>
+            <div class="row"><span>  prod</span><span>kube-prod</span><span>default</span><span class="prod">12d · confirm</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="beats" id="flow">
+        <article class="beat">
+          <small>01 · scan</small>
+          <h2>Discovery is read-only.</h2>
+          <p>A file is a kubeconfig because of its structure, not its name. Scan walks <code>$HOME</code> and writes nothing.</p>
+        </article>
+        <article class="beat">
+          <small>02 · organize</small>
+          <h2>Sources stay put.</h2>
+          <p>Preview first. <code>--apply</code> writes <code>~/.kube/config</code>. Colliding names become <code>~2</code>, <code>~3</code>. Existing names stay.</p>
+        </article>
+        <article class="beat">
+          <small>03 · switch</small>
+          <h2>Pick a context.</h2>
+          <p>The picker shows cluster, namespace, and certificate expiry. Production switches wait for an independent <code>y</code>.</p>
+        </article>
+        <article class="beat">
+          <small>04 · speak</small>
+          <h2>Voice stays local.</h2>
+          <p>Optional speech maps to a closed command list. Transcripts never become a shell command.</p>
+        </article>
+      </section>
+
+      <section class="safety">
+        <p class="kicker">safety</p>
+        <h2>Security is the default.</h2>
+        <p>Vena treats every kubeconfig as hostile input, keeps secrets local, and writes only after an explicit apply.</p>
+        <div class="guards">
+          <article><strong>Hostile YAML rejected</strong><span>Anchors, aliases, merge keys, duplicate keys, and explicit tags fail closed.</span></article>
+          <article><strong>Plugins stay isolated</strong><span>Merge refuses exec and auth-provider users. Organize keeps them out until <code>--trust-plugins</code>.</span></article>
+          <article><strong>Writes are hardened</strong><span>Updates are atomic and <code>0600</code>. A concurrent edit is refused.</span></article>
+        </div>
+      </section>
+
+      <section class="sponsor" id="sponsor">
+        <p class="kicker">sponsor</p>
+        <h2>Vena stays free.</h2>
+        <p>There is no paid tier and nothing to buy. If Vena helped you, a star or a sponsorship keeps the work going.</p>
+        <div class="actions">
+          <a class="btn blood" href="https://github.com/sponsors/tafaust">GitHub Sponsors</a>
+          <a class="btn line" href="https://ko-fi.com/tafaust">Ko-fi</a>
+          <a class="btn line" href="https://github.com/tafaust/vena">Star on GitHub</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>MIT · made with love in Germany</span>
+      <span>
+        <a href="./docs/">Docs</a>
+        ·
+        <a href="https://blood-lang.org/">Blood</a>
+        ·
+        <a href="https://github.com/tafaust/vena">Source</a>
+      </span>
+    </footer>
+  </div>
+  <script src="./ascii.js"></script>
+  <script src="./site.js"></script>
+</body>
+</html>

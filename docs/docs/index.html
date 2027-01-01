@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Docs · Vena</title>
+  <meta name="description" content="Install Vena, scan kubeconfigs, organize ~/.kube/config, switch context, and optionally drive the CLI by voice.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="../favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="../favicon.png">
+  <link rel="stylesheet" href="../site.css">
+</head>
+<body class="docs">
+  <canvas id="ascii" aria-hidden="true"></canvas>
+  <div class="veil" aria-hidden="true"></div>
+  <div class="shell">
+    <header class="top">
+      <a class="logo" href="../" aria-label="Vena home">
+        <img src="../vena-logo.png" width="832" height="321" alt="Vena">
+      </a>
+      <nav class="nav" aria-label="Main">
+        <a class="hide-sm" href="../#flow">How it works</a>
+        <a class="now" href="./">Docs</a>
+        <a class="hide-sm" href="https://github.com/tafaust/vena">GitHub</a>
+        <a class="btn blood" href="#sponsor">Sponsor</a>
+      </nav>
+    </header>
+
+    <div class="guide">
+      <aside aria-label="Documentation">
+        <div class="label">Get started</div>
+        <a href="#install">Install</a>
+        <a href="#vena">Picker</a>
+        <div class="label">Commands</div>
+        <a href="#scan">scan</a>
+        <a href="#organize">organize</a>
+        <a href="#merge">merge</a>
+        <a href="#verify">verify</a>
+        <a href="#asr">asr</a>
+        <div class="label">Project</div>
+        <a href="#safety">Safety</a>
+        <a href="#sponsor">Sponsor</a>
+      </aside>
+
+      <article>
+        <p class="kicker">documentation</p>
+        <h1>Keep every kubeconfig in one flow.</h1>
+        <p class="intro">Vena walks your home directory for real kubeconfig files, consolidates them into <code>~/.kube/config</code>, and lets you switch context. Written in <a href="https://blood-lang.org/">Blood</a>. One binary. Local speech is optional.</p>
+
+        <section id="install">
+          <h2>Install</h2>
+          <p>Needs macOS Apple Silicon or Linux, a C compiler, and Blood 0.0.30. The installer fetches Blood if needed. Intel macOS is unsupported. The installer never reads or writes kubeconfig files.</p>
+          <pre><code>git clone https://github.com/tafaust/vena.git
+cd vena
+./install.sh</code></pre>
+          <p>The binary lands in <code>~/.local/bin/vena</code>. Optional speech:</p>
+          <pre><code>./install.sh --asr en
+./install.sh --asr de</code></pre>
+          <p class="note">If your shell sets <code>KUBECONFIG</code> to anything other than <code>~/.kube/config</code>, vena refuses to run. Unset it first.</p>
+        </section>
+
+        <section id="vena">
+          <h2>vena</h2>
+          <p>Open the circulatory picker. <code>vena tui</code> is the same screen, with optional <code>--namespace</code>.</p>
+          <pre><code>vena
+vena tui --namespace monitoring</code></pre>
+          <table class="table">
+            <thead><tr><th>Key</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td><code>j</code> / <code>k</code> / arrows</td><td>Move</td></tr>
+              <tr><td><code>/</code></td><td>Search context, cluster, and namespace</td></tr>
+              <tr><td><code>Enter</code></td><td>Switch</td></tr>
+              <tr><td><code>n</code></td><td>Edit namespace</td></tr>
+              <tr><td><code>Esc</code></td><td>Cancel search or editing</td></tr>
+              <tr><td><code>q</code></td><td>Quit</td></tr>
+              <tr><td><code>y</code></td><td>Confirm a production switch</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section id="scan">
+          <h2>vena scan</h2>
+          <p>Read-only discovery. Hidden directories are included. Symlinks are skipped. The managed config and <code>config.bak</code> are skipped. On a terminal, scan prints live progress.</p>
+          <pre><code>vena scan
+vena scan --root "$HOME/Downloads"</code></pre>
+        </section>
+
+        <section id="organize">
+          <h2>vena organize</h2>
+          <p>Preview consolidation from <code>$HOME</code>, then write <code>~/.kube/config</code> with <code>--apply</code>. Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as <code>~2</code>, <code>~3</code>. Auth plugins stay out until <code>--trust-plugins</code>.</p>
+          <pre><code>vena organize
+vena organize --include Downloads/staging.yaml --apply
+vena organize --embed-certs --prefer-newer-certs --apply
+vena organize --trust-plugins --apply</code></pre>
+          <p>A truncated scan cannot be applied. Certificate checks use <code>/usr/bin/openssl</code>.</p>
+        </section>
+
+        <section id="merge">
+          <h2>vena merge</h2>
+          <p>Import named entries from one file. Existing names stay unchanged. Colliding imports are stored as <code>~2</code>, <code>~3</code>. Files with exec or auth-provider users are refused. Relative credential paths must stay inside the source directory.</p>
+          <pre><code>vena merge ~/Downloads/staging.yaml</code></pre>
+        </section>
+
+        <section id="verify">
+          <h2>vena verify</h2>
+          <p>Check the current context with <code>kubectl auth whoami</code>. The cluster must be reachable. Certificate date rotation is an organize policy, not this command.</p>
+          <pre><code>vena verify</code></pre>
+        </section>
+
+        <section id="asr">
+          <h2>vena asr</h2>
+          <p>Control Vena from local speech. Install the helper first. Spoken phrases map to a closed command list: <code>scan</code>, <code>organize</code>, <code>apply</code>, <code>merge NAME</code>, <code>verify</code>, <code>picker</code>, <code>help</code>, or a context switch. Apply, merge, fuzzy matches, and production switches still need keyboard confirmation.</p>
+          <pre><code>vena asr
+vena asr --preview
+vena asr --language de --preview
+vena asr --text "scan"</code></pre>
+        </section>
+
+        <section id="safety">
+          <h2>Safety</h2>
+          <p>Security is the default. Scan and preview never write. Tokens and private keys stay out of logs. YAML and speech transcripts are never passed through a shell. Production switching always needs a separate confirmation.</p>
+        </section>
+
+        <section id="sponsor">
+          <h2>Sponsor</h2>
+          <p>Vena is free and open source. There is no paid product. If it helped you, a star or a sponsorship keeps the work going.</p>
+          <p>
+            <a href="https://github.com/sponsors/tafaust">GitHub Sponsors</a>
+            ·
+            <a href="https://ko-fi.com/tafaust">Ko-fi</a>
+            ·
+            <a href="https://github.com/tafaust/vena">Star the repo</a>
+          </p>
+        </section>
+      </article>
+    </div>
+
+    <footer class="foot">
+      <span>MIT · made with love in Germany</span>
+      <span>
+        <a href="../">Home</a>
+        ·
+        <a href="https://github.com/tafaust/vena">Source</a>
+      </span>
+    </footer>
+  </div>
+  <script src="../ascii.js"></script>
+  <script src="../site.js"></script>
+</body>
+</html>
