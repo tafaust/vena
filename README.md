@@ -1,6 +1,8 @@
 <div align="center">
 
+<!--
 <img alt="Vena" src="assets/vena-logo.png" width="420">
+//--> 
 
 <a href="assets/vena-banner.mp4"><img alt="Vena banner" src="assets/vena-banner.webp" width="800"></a>
 
