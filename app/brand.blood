@@ -28,7 +28,7 @@ priv fn drop_row(art: str, color: bool) -> str {
 
 pub fn brand_help(color: bool) -> str {
     let name = paint("VENA", "$BOLD_ANSI$CRIMSON_ANSI", color)
-    let ver = paint("0.1.1", DIM_ANSI, color)
+    let ver = paint("0.2.0", DIM_ANSI, color)
     let tag = paint("Kubernetes has a circulatory system now.", INK_ANSI, color)
     let line = paint("written in blood. built for kubernetes.", DIM_ANSI, color)
     let d0 = drop_row("        ▄█▄", color)
@@ -62,7 +62,7 @@ priv fn help_line(cmd: str, desc: str, color: bool) -> str {
 
 pub fn brand_version(color: bool) -> str {
     let name = paint("vena", "$BOLD_ANSI$CRIMSON_ANSI", color)
-    "$name 0.1.1\n"
+    "$name 0.2.0\n"
 }
 
 pub fn brand_note(label: str, body: str, color: bool) -> str {

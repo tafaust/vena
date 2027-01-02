@@ -2,7 +2,7 @@ namespace vena
 
 /// Standalone kubeconfig merge and context picker.
 @derive(cli.Command)
-@cli.Command(name: "vena", version: "0.1.1")
+@cli.Command(name: "vena", version: "0.2.0")
 pub enum Cmd {
     @cli.Command(root: true)
     Default,
