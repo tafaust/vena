@@ -294,6 +294,21 @@ test "exclude selection drops explicitly listed discovered kubeconfigs" {
         assert mixed.files.len() == 1
         assert mixed.filtered == 2
         assert mixed.files[0].path == "/home/u/b"
+        std.sys.Fs.make_dir_all("/home/u/lab")?
+        std.sys.write_text("/home/u/lab/old.yaml", SOURCE1)?
+        let nested = discover("/home/u", "/home/u/.kube/config")?
+        exclude_discovered(mut nested, "/home/u", ["old.yaml"])?
+        assert nested.files.len() == 3
+        let named = discover("/home/u", "/home/u/.kube/config")?
+        exclude_discovered(mut named, "/home/u", ["alias-context"])?
+        assert named.files.len() == 3
+        for file in named.files {
+            assert file.path != "/home/u/b"
+        }
+        let by_context = discover("/home/u", "/home/u/.kube/config")?
+        exclude_discovered(mut by_context, "/home/u", ["dev"])?
+        assert by_context.files.len() == 1
+        assert by_context.files[0].path == "/home/u/b"
     }
 }
 

@@ -442,7 +442,9 @@ test "cli smoke organize --exclude skips listed kubeconfigs" {
     defer tmp.close_quiet()
     let home = tmp.path()
     let keep = tmp.join("keep.yaml")?
-    let skip = tmp.join("skip.yaml")?
+    let lab = tmp.join("lab")?
+    std.sys.Fs.make_dir_all(lab)?
+    let skip = std.path.join(lab, "skip.yaml")
     write_kube(keep, "https://keep.example.invalid", "keep-token", "keep")?
     write_kube(skip, "https://skip.example.invalid", "skip-token", "skip")?
     let bin = cli_bin()?
@@ -450,7 +452,10 @@ test "cli smoke organize --exclude skips listed kubeconfigs" {
     assert preview.code == 0u8
     assert preview.stdout.contains(std.path.resolve(keep)?)
     assert !preview.stdout.contains("https://skip.example.invalid")
-    assert run_vena(bin, home, ["organize", "--exclude", "skip.yaml", "--apply"])?.code == 0u8
+    let by_context = run_vena(bin, home, ["organize", "--exclude", "skip"])?
+    assert by_context.code == 0u8
+    assert !by_context.stdout.contains("https://skip.example.invalid")
+    assert run_vena(bin, home, ["organize", "--exclude", "skip", "--apply"])?.code == 0u8
     let cfg = tmp.join(".kube/config")?
     let text = file_text(cfg)?
     assert text.contains("keep-token")
