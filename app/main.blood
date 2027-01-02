@@ -36,7 +36,7 @@ pub enum Cmd {
         apply: bool = false,
         /// Restrict imports to explicitly listed files (repeat --include for more).
         include: Vec<str> = [],
-        /// Skip explicitly listed files (repeat --exclude for more).
+        /// Skip files by path, filename, or context name (repeat --exclude for more).
         exclude: Vec<str> = [],
         /// Include discovered exec/auth-provider configurations after reviewing trust.
         trust_plugins: bool = false,

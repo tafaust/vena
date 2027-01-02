@@ -210,6 +210,40 @@ priv fn discovered_path(discovered: Discovery, root: str, arg: str)
     path
 }
 
+priv fn pathish(arg: str) -> bool {
+    std.path.is_abs(arg) || arg.contains("/")
+}
+
+priv fn push_unique(mut paths: Vec<str>, path: str) {
+    if !paths.contains(path) { paths.push(path.clone()) }
+}
+
+priv fn file_named(path: str, name: str) -> bool {
+    let base = std.path.file_name(path) catch { std.NotFound => return false }
+    base == name
+}
+
+priv fn has_context(file: FoundConfig, name: str) -> bool fails { KubeError } {
+    let doc = parse_config(file.prepared)?
+    for row in contexts(doc)? {
+        if row.name == name { return true }
+    }
+    false
+}
+
+priv fn match_exclude(discovered: Discovery, root: str, arg: str)
+    -> Vec<str> needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    if pathish(arg) { return [discovered_path(discovered, root, arg)?] }
+    let matched: Vec<str> = []
+    for file in discovered.files {
+        if file_named(file.path, arg) || has_context(file, arg)? {
+            push_unique(mut matched, file.path)
+        }
+    }
+    if matched.is_empty() { fail .InvalidConfig }
+    matched
+}
+
 pub fn select_discovered(mut discovered: Discovery, root: str, include: Vec<str>)
     needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
     if include.is_empty() { return }
@@ -231,8 +265,9 @@ pub fn exclude_discovered(mut discovered: Discovery, root: str, exclude: Vec<str
     if exclude.is_empty() { return }
     let skipped: Vec<str> = []
     for arg in exclude {
-        let path = discovered_path(discovered, root, arg)?
-        if !skipped.contains(path) { skipped.push(path) }
+        for path in match_exclude(discovered, root, arg)? {
+            push_unique(mut skipped, path)
+        }
     }
     let kept: Vec<FoundConfig> = []
     for file in discovered.files {
