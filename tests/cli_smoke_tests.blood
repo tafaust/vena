@@ -436,6 +436,30 @@ current-context: expired
 }
 
 @timeout(ms: 60000)
+test "cli smoke organize --exclude skips listed kubeconfigs" {
+    provide { std.sys.Host, std.os.Libc } {
+    let tmp = std.test.TempDir.with_prefix("vena-exclude")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let keep = tmp.join("keep.yaml")?
+    let skip = tmp.join("skip.yaml")?
+    write_kube(keep, "https://keep.example.invalid", "keep-token", "keep")?
+    write_kube(skip, "https://skip.example.invalid", "skip-token", "skip")?
+    let bin = cli_bin()?
+    let preview = run_vena(bin, home, ["organize", "--exclude", "skip.yaml"])?
+    assert preview.code == 0u8
+    assert preview.stdout.contains(std.path.resolve(keep)?)
+    assert !preview.stdout.contains("https://skip.example.invalid")
+    assert run_vena(bin, home, ["organize", "--exclude", "skip.yaml", "--apply"])?.code == 0u8
+    let cfg = tmp.join(".kube/config")?
+    let text = file_text(cfg)?
+    assert text.contains("keep-token")
+    assert !text.contains("skip-token")
+    assert file_text(skip)?.contains("skip-token")
+    }
+}
+
+@timeout(ms: 60000)
 test "cli smoke ASR preview, refusal, and production confirmation" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
     let tmp = std.test.TempDir.with_prefix("vena-asr")?

@@ -275,6 +275,28 @@ test "include selection limits consolidation to explicitly discovered paths" {
     }
 }
 
+test "exclude selection drops explicitly listed discovered kubeconfigs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/a", SOURCE1)?
+        std.sys.write_text("/home/u/b", SOURCE2)?
+        std.sys.write_text("/home/u/c", COLLISION)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        exclude_discovered(mut found, "/home/u", ["a", "c"])?
+        assert found.files.len() == 1
+        assert found.filtered == 2
+        assert found.files[0].path == "/home/u/b"
+        let missing: Option<()> = try exclude_discovered(mut found, "/home/u", ["missing.yaml"])
+        assert missing.is_none()
+        let mixed = discover("/home/u", "/home/u/.kube/config")?
+        select_discovered(mut mixed, "/home/u", ["a", "b"])?
+        exclude_discovered(mut mixed, "/home/u", ["a"])?
+        assert mixed.files.len() == 1
+        assert mixed.filtered == 2
+        assert mixed.files[0].path == "/home/u/b"
+    }
+}
+
 test "organize drops locally verified expired certificate users and their contexts" {
     let now = 2_000_000_000_000_000_000
     let p = Plan {
