@@ -3,7 +3,7 @@
 ## 0.2.0
 
 - `vena organize` drops locally verified expired client-certificate users and the contexts that used them.
-- `vena organize --exclude` skips one or more discovered kubeconfigs.
+- `vena organize --exclude` skips discovered kubeconfigs by path, filename, or context name.
 
 ## 0.1.0
 

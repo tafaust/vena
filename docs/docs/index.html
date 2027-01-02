@@ -89,10 +89,10 @@ vena scan --root "$HOME/Downloads"</code></pre>
 
         <section id="organize">
           <h2>vena organize</h2>
-          <p>Preview consolidation from <code>$HOME</code>, then write <code>~/.kube/config</code> with <code>--apply</code>. Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as <code>~2</code>, <code>~3</code>. <code>--include</code> keeps only the listed files. <code>--exclude</code> skips one or more discovered kubeconfigs. Auth plugins stay out until <code>--trust-plugins</code>.</p>
+          <p>Preview consolidation from <code>$HOME</code>, then write <code>~/.kube/config</code> with <code>--apply</code>. Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as <code>~2</code>, <code>~3</code>. <code>--include</code> keeps only the listed files. <code>--exclude</code> skips discovered kubeconfigs by path, filename, or context name. Auth plugins stay out until <code>--trust-plugins</code>.</p>
           <pre><code>vena organize
 vena organize --include Downloads/staging.yaml --apply
-vena organize --exclude Downloads/old.yaml --exclude lab/kubeconfig --apply
+vena organize --exclude old.yaml --exclude staging --apply
 vena organize --embed-certs --prefer-newer-certs --apply
 vena organize --trust-plugins --apply</code></pre>
           <p>A truncated scan cannot be applied. Certificate checks use <code>/usr/bin/openssl</code>. Organize drops client-certificate users and contexts whose certificates OpenSSL can verify as expired. Tokens and unreadable credentials stay.</p>
