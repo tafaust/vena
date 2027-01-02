@@ -1,11 +1,11 @@
 namespace vena
 
-test "branded help names the circulatory picker and 0.1.0" {
+test "branded help names the circulatory picker and 0.1.1" {
     let help = brand_help(false)
     assert help.contains("VENA")
     assert help.contains("▄█████▄")
     assert help.contains("▀████▄ █▄████▀")
-    assert help.contains("0.1.0")
+    assert help.contains("0.1.1")
     assert help.contains("Kubernetes has a circulatory system now.")
     assert help.contains("vena scan")
     assert help.contains("production names need a separate y")

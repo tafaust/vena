@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- `vena organize` drops locally verified expired client-certificate users and the contexts that used them.
+
 ## 0.1.0
 
 - First Vena release: discover kubeconfigs, consolidate them without deleting sources, and switch context from a TUI or optional local speech.
