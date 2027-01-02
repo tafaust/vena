@@ -94,7 +94,7 @@ vena scan --root "$HOME/Downloads"</code></pre>
 vena organize --include Downloads/staging.yaml --apply
 vena organize --embed-certs --prefer-newer-certs --apply
 vena organize --trust-plugins --apply</code></pre>
-          <p>A truncated scan cannot be applied. Certificate checks use <code>/usr/bin/openssl</code>.</p>
+          <p>A truncated scan cannot be applied. Certificate checks use <code>/usr/bin/openssl</code>. Organize drops client-certificate users and contexts whose certificates OpenSSL can verify as expired. Tokens and unreadable credentials stay.</p>
         </section>
 
         <section id="merge">

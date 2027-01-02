@@ -127,7 +127,7 @@ https://github.com/user-attachments/assets/e991c268-0f0f-45f5-ae18-23319a022a33
 
 https://github.com/user-attachments/assets/db40e52e-57fd-4623-8209-1511b016672a
 
-Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as `~2`, `~3`, …. Auth plugins stay out until `--trust-plugins`. Certificate checks use `/usr/bin/openssl`. Private keys go in on stdin. A newer certificate wins only when identity and dates agree, and only with `--prefer-newer-certs`.
+Duplicates are decided by cluster settings and credential bodies, not filenames. Colliding names stay as `~2`, `~3`, …. Auth plugins stay out until `--trust-plugins`. Certificate checks use `/usr/bin/openssl`. Private keys go in on stdin. A newer certificate wins only when identity and dates agree, and only with `--prefer-newer-certs`. Expired client certificates that OpenSSL can verify are dropped with the contexts that used them. Tokens, plugins, and unreadable certificates stay. `--no-certs` skips that inspection.
 
 Safety caps: 2,000,000 visited files, 512 candidates, 64 MiB retained text, 16 MiB per file. A truncated scan cannot be applied.
 
