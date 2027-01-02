@@ -16,6 +16,8 @@ Find every kubeconfig, merge without deleting sources, switch context from a TUI
 <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-DC1F3A?labelColor=090909"></a>
 <a href="https://github.com/sponsors/tafaust"><img alt="GitHub Sponsors" src="https://img.shields.io/badge/Sponsor-tafaust-DC1F3A?labelColor=090909&logo=github"></a>
 <a href="https://ko-fi.com/tafaust"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?labelColor=090909&logo=ko-fi&logoColor=white"></a>
+<br>
+<a href="https://www.producthunt.com/products/vena-2?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-vena-2" target="_blank" rel="noopener noreferrer"><img alt="Vena - Kubernetes kubeconfig manager | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1395791&amp;theme=light&amp;t=1798891123553"></a>
 
 <p align="center">
 <a href="https://tafaust.github.io/vena/">Site</a> · <a href="https://tafaust.github.io/vena/docs/">Docs</a> · <a href="#install">Install</a> · <a href="#vena">vena</a> · <a href="#vena-scan">scan</a> · <a href="#vena-organize">organize</a> · <a href="#vena-merge">merge</a> · <a href="#vena-verify">verify</a> · <a href="#vena-asr">asr</a>
