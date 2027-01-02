@@ -199,25 +199,47 @@ pub fn discover_live(root: str, target: str, opt: ScanOptions, tick: (Discovery,
     scan
 }
 
+priv fn discovered_path(discovered: Discovery, root: str, arg: str)
+    -> str needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    let absolute = if std.path.is_abs(arg) { arg.clone() } else { std.path.join(root, arg) }
+    let path = std.path.resolve(absolute)?
+    let exists = for file in discovered.files {
+        if file.path == path { break true }
+    } else { false }
+    if !exists { fail .InvalidConfig }
+    path
+}
+
 pub fn select_discovered(mut discovered: Discovery, root: str, include: Vec<str>)
     needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
     if include.is_empty() { return }
     let chosen: Vec<str> = []
     for arg in include {
-        let absolute = if std.path.is_abs(arg) { arg.clone() } else { std.path.join(root, arg) }
-        let path = std.path.resolve(absolute)?
-        let exists = for file in discovered.files {
-            if file.path == path { break true }
-        } else { false }
-        if !exists { fail .InvalidConfig }
+        let path = discovered_path(discovered, root, arg)?
         if !chosen.contains(path) { chosen.push(path) }
     }
     let selected: Vec<FoundConfig> = []
     for file in discovered.files {
         if chosen.contains(file.path) { selected.push(file.clone()) }
     }
-    discovered.filtered = discovered.files.len() - selected.len()
+    discovered.filtered += discovered.files.len() - selected.len()
     discovered.files = selected
+}
+
+pub fn exclude_discovered(mut discovered: Discovery, root: str, exclude: Vec<str>)
+    needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
+    if exclude.is_empty() { return }
+    let skipped: Vec<str> = []
+    for arg in exclude {
+        let path = discovered_path(discovered, root, arg)?
+        if !skipped.contains(path) { skipped.push(path) }
+    }
+    let kept: Vec<FoundConfig> = []
+    for file in discovered.files {
+        if !skipped.contains(file.path) { kept.push(file.clone()) }
+    }
+    discovered.filtered += discovered.files.len() - kept.len()
+    discovered.files = kept
 }
 
 pub fn scan_report(found: Discovery, root: str = "", color: bool = false) -> str {
