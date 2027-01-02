@@ -37,6 +37,8 @@ pub struct Plan {
     pub cert_verified: u64 = 0,
     pub conflicts: u64 = 0,
     pub skipped_plugins: u64 = 0,
+    pub expired_users: u64 = 0,
+    pub expired_contexts: u64 = 0,
 }
 
 @derive(Copy)
@@ -398,7 +400,46 @@ pub fn plan_organization(existing: str, found: Discovery, root: str, opt: Organi
         import_config(mut p, file.prepared, root, file.path, opt, now, false)?
         p.accepted.push(file.path.clone())
     }
+    prune_expired(mut p, now)
     p
+}
+
+priv fn expired_user(user: NamedRec, now: i64) -> bool {
+    if user.cert is .Some(info) { return now >= info.end }
+    false
+}
+
+// Drop only credentials whose client certificate was locally verified as expired.
+priv fn prune_expired(mut p: Plan, now: i64) {
+    let expired: Vec<str> = []
+    for user in p.users {
+        if expired_user(user, now) { expired.push(user.name.clone()) }
+    }
+    if expired.is_empty() { return }
+    let kept_contexts: Vec<ContextRec> = []
+    for ctx in p.contexts {
+        if expired.contains(ctx.user) {
+            p.expired_contexts += 1
+            note(mut p, "Dropped expired context ${terminal.sanitize(ctx.name)}.")
+            if p.active == ctx.name { p.active = "" }
+            continue
+        }
+        kept_contexts.push(ctx.clone())
+    }
+    p.contexts = kept_contexts
+    let kept_users: Vec<NamedRec> = []
+    for user in p.users {
+        if expired.contains(user.name) {
+            p.expired_users += 1
+            let stamp = if user.cert is .Some(info) {
+                std.time.format_rfc3339(std.time.Timestamp { ns: info.end })
+            } else { "" }
+            note(mut p, "Dropped expired certificate user ${terminal.sanitize(user.name)}; expired $stamp.")
+            continue
+        }
+        kept_users.push(user.clone())
+    }
+    p.users = kept_users
 }
 
 priv fn referenced(p: Plan, name: str) -> bool {
@@ -463,6 +504,7 @@ pub fn plan_report(p: Plan, found: Discovery, root: str = "", color: bool = fals
     out.push(brand_stat("dupes", "${p.duplicate_clusters} clusters · ${p.duplicate_users} users · ${p.duplicate_contexts} contexts", color))
     out.push(brand_stat("certs", "Likely certificate rotations: ${p.rotations} · conflict events: ${p.conflicts}", color))
     out.push(brand_stat("verify", "${p.cert_verified}/${p.cert_candidates} unique certificate credentials locally verified", color))
+    out.push(brand_stat("expired", "${p.expired_contexts} contexts · ${p.expired_users} users dropped", color))
     for line in p.notes { out.push(brand_row("·", line, color)) }
     out
 }
@@ -470,7 +512,7 @@ pub fn plan_report(p: Plan, found: Discovery, root: str = "", color: bool = fals
 pub fn apply_organization(path: str, snapshot: Option<str>, plan: Plan, found: Discovery)
     needs { std.sys.Fs } fails { KubeError, std.sys.IoError } {
     if found.truncated { fail .Unsupported }
-    if found.files.is_empty() { return }
+    if found.files.is_empty() && plan.expired_users == 0 && plan.expired_contexts == 0 { return }
     for file in found.files {
         if plan.accepted.contains(file.path) && read_config(file.path)? != file.original { fail .Changed }
     }

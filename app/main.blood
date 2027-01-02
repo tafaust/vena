@@ -181,7 +181,7 @@ priv fn run_organize(path: str, root: Option<str>, all: bool, apply: bool, inclu
             std.sys.Stdio.eprintln("${brand_note("braid", "Refusing to apply incomplete scan; narrow --root.", color)}")
             return 2
         }
-        if plan.accepted.is_empty() {
+        if plan.accepted.is_empty() && plan.expired_users == 0 && plan.expired_contexts == 0 {
             std.sys.Stdio.write_out(brand_note("braid", "Nothing accepted. No files changed.", color))?
             return 0
         }
