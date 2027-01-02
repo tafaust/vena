@@ -341,6 +341,100 @@ test "cli smoke organize rotates embedded certificates only when asked" {
     }
 }
 
+@timeout(ms: 120000)
+test "cli smoke organize drops expired certificate entries from the managed config" {
+    provide { std.sys.Host, std.os.Libc } {
+    let tmp = std.test.TempDir.with_prefix("vena-expired")?
+    defer tmp.close_quiet()
+    let home = tmp.path()
+    let root = tmp.join("certs")?
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all(tmp.join(".kube")?)?
+    run_openssl(root, ["req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365", "-subj", "/CN=demo-ca", "-keyout", "ca.key", "-out", "ca.crt"])?
+    run_openssl(root, ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=expired", "-keyout", "old.key", "-out", "old.csr"])?
+    std.sys.Fs.make_dir_all(std.path.join(root, "demoCA"))?
+    std.sys.write_text(std.path.join(root, "demoCA/index.txt"), "")?
+    std.sys.write_text(std.path.join(root, "demoCA/serial"), "01\n")?
+    std.sys.write_text(std.path.join(root, "ca.cnf"), """
+[ ca ]
+default_ca = CA_default
+[ CA_default ]
+dir = ./demoCA
+database = $$dir/index.txt
+serial = $$dir/serial
+new_certs_dir = $$dir
+certificate = ./ca.crt
+private_key = ./ca.key
+default_md = sha256
+policy = policy_any
+default_startdate = 20200101000000Z
+default_enddate = 20200102000000Z
+[ policy_any ]
+commonName = supplied
+""")?
+    run_openssl(root, ["ca", "-batch", "-config", "ca.cnf", "-in", "old.csr", "-out", "old.crt"])?
+    run_openssl(root, ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=live", "-keyout", "new.key", "-out", "new.csr"])?
+    run_openssl(root, ["x509", "-req", "-in", "new.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-set_serial", "2", "-days", "30", "-out", "new.crt"])?
+    let old_b64 = pem_b64(std.path.join(root, "old.crt"))?
+    let new_b64 = pem_b64(std.path.join(root, "new.crt"))?
+    let old_key = pem_b64(std.path.join(root, "old.key"))?
+    let new_key = pem_b64(std.path.join(root, "new.key"))?
+    let ca_b64 = pem_b64(std.path.join(root, "ca.crt"))?
+    let managed = """
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://example.invalid
+    certificate-authority-data: $ca_b64
+users:
+- name: old
+  user:
+    client-certificate-data: $old_b64
+    client-key-data: $old_key
+- name: live
+  user:
+    client-certificate-data: $new_b64
+    client-key-data: $new_key
+- name: token
+  user:
+    token: keep-me
+contexts:
+- name: expired
+  context: {cluster: c, user: old}
+- name: live
+  context: {cluster: c, user: live}
+- name: token
+  context: {cluster: c, user: token}
+current-context: expired
+"""
+    let cfg = tmp.join(".kube/config")?
+    std.sys.write_text(cfg, managed)?
+    let bin = cli_bin()?
+    let preview = run_vena(bin, home, ["organize", "--embed-certs"])?
+    assert preview.code == 0u8
+    assert preview.stdout.contains("Dropped expired context expired.")
+    assert preview.stdout.contains("1 contexts")
+    assert preview.stdout.contains("1 users")
+    assert file_text(cfg)? == managed
+    let applied = run_vena(bin, home, ["organize", "--embed-certs", "--apply"])?
+    assert applied.code == 0u8
+    let next = file_text(cfg)?
+    assert !next.contains(old_b64) && !next.contains(old_key)
+    assert next.contains(new_b64) && next.contains(new_key)
+    assert next.contains("keep-me")
+    let doc = parse_config(next)?
+    let rows = contexts(doc)?
+    assert rows.len() == 2
+    assert rows[0].name == "live" || rows[1].name == "live"
+    assert rows[0].name == "token" || rows[1].name == "token"
+    assert current_context(doc)? != "expired"
+    assert file_mode(cfg)? == 384u16
+    assert file_text(tmp.join(".kube/config.bak")?)? == managed
+    }
+}
+
 @timeout(ms: 60000)
 test "cli smoke ASR preview, refusal, and production confirmation" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {

@@ -274,3 +274,60 @@ test "include selection limits consolidation to explicitly discovered paths" {
         assert found.files[0].path == "/home/u/b"
     }
 }
+
+test "organize drops locally verified expired certificate users and their contexts" {
+    let now = 2_000_000_000_000_000_000
+    let p = Plan {
+        clusters: [NamedRec { name: "c", body: "{server: https://a.example.invalid}", extra: "", signature: "c" }],
+        users: [
+            NamedRec { name: "old", body: "{client-certificate-data: YQ==}", extra: "", signature: "old",
+                cert: .Some(CertInfo { subject: "CN=u", issuer: "CN=ca", serial: "01", start: 1, end: now - 1 }) },
+            NamedRec { name: "live", body: "{client-certificate-data: Yg==}", extra: "", signature: "live",
+                cert: .Some(CertInfo { subject: "CN=u", issuer: "CN=ca", serial: "02", start: 1, end: now + 1 }) },
+            NamedRec { name: "token", body: "{token: keep}", extra: "", signature: "token" },
+        ],
+        contexts: [
+            ContextRec { name: "old", cluster: "c", user: "old", body: "{cluster: c, user: old}", extra: "", profile: "old" },
+            ContextRec { name: "live", cluster: "c", user: "live", body: "{cluster: c, user: live}", extra: "", profile: "live" },
+            ContextRec { name: "token", cluster: "c", user: "token", body: "{cluster: c, user: token}", extra: "", profile: "token" },
+        ],
+        active: "old",
+    }
+    prune_expired(mut p, now)
+    assert p.expired_users == 1
+    assert p.expired_contexts == 1
+    assert p.users.len() == 2
+    assert p.contexts.len() == 2
+    assert p.active == ""
+    let output = plan_yaml(p)?
+    let doc = parse_config(output)?
+    let rows = contexts(doc)?
+    assert rows.len() == 2
+    assert rows[0].name == "live" && rows[0].user == "live"
+    assert rows[1].name == "token" && rows[1].user == "token"
+    assert users_named(doc, "token")?
+    assert !users_named(doc, "old")?
+    assert !plan_report(p, Discovery {}).contains("keep}")
+}
+
+priv fn users_named(doc: yaml.Doc, name: str) -> bool fails { KubeError } {
+    if section(doc, "users")? is .Some(seq) {
+        let cur = doc.first_child(seq)
+        while cur is .Some(n) {
+            if named(doc, n, "users")? == name { return true }
+            cur = doc.next_child(seq, n)
+        }
+    }
+    false
+}
+
+test "uninspectable credentials stay even when certificate inspection is off" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/a", SOURCE1)?
+        let found = discover("/home/u", "/home/u/.kube/config")?
+        let p = plan_organization(EMPTY_CONFIG, found, "/home/u", OrganizeOptions { inspect_certs: false }, 9_000_000_000_000_000_000)?
+        assert p.expired_users == 0
+        assert contexts(parse_config(plan_yaml(p)?)?)?.len() == 1
+    }
+}
